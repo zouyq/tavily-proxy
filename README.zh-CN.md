@@ -55,7 +55,39 @@ curl -X POST 'https://your-worker.workers.dev/search' \
   -d '{"query":"latest AI news","max_results":5}'
 ```
 
-**管理后台**：打开 `/admin`，用 `ADMIN_KEY` 登录，添加 `tvly-...` Key。
+**管理后台**：打开 `/admin`，用 `ADMIN_KEY` 登录，添加上游 `tvly-...` Key。控制台支持 **中文 / EN**，统计分析默认折叠，点击后展开。
+
+## 多上游 API Key 怎么配
+
+客户端始终只用 **一个** 代理令牌（`API_TOKEN`）。真正的 Tavily 上游 Key 存在 **D1 Key 池**里，不要写进 Wrangler secret。
+
+**管理后台（推荐）**
+
+1. 打开 `/admin`，用 `ADMIN_KEY` 登录
+2. 在 **添加 Key** 里粘贴多个 Key：
+   - 每行一个，或
+   - 逗号 / 分号分隔，或
+   - JSON 数组：`["tvly-aaa","tvly-bbb"]`
+3. 可选填写统一备注 → **添加**
+4. 在 **负载均衡** 里选策略并保存
+
+**管理 API**
+
+```bash
+# 单个
+curl -X POST 'https://your-worker.workers.dev/api/keys' \
+  -H 'x-admin-key: YOUR_ADMIN_KEY' \
+  -H 'Content-Type: application/json' \
+  -d '{"apiKey":"tvly-...","note":"账号1"}'
+
+# 批量
+curl -X POST 'https://your-worker.workers.dev/api/keys' \
+  -H 'x-admin-key: YOUR_ADMIN_KEY' \
+  -H 'Content-Type: application/json' \
+  -d '{"apiKeys":["tvly-a","tvly-b","tvly-c"],"note":"批量"}'
+```
+
+`keys` 可作为 `apiKeys` 的别名。重复 Key 会跳过。池会在健康 Key 间负载均衡（默认 `most_remaining`）。
 
 ## 部署
 
@@ -82,7 +114,8 @@ npm run dev
 
 - 健康 Key：`active`、未冷却、有剩余额度；优先无连续网络失败的 Key
 - 成功：优先按响应消耗字段扣费，否则用后台默认成本；扣尽 → `exhausted`（下月 UTC 1 日重置）
-- `432` → 额度耗尽；`429` → 冷却；`401/403/5xx/网络` → 累计失败 → `deprecated`
+- 额度耗尽 / `432` → 本月标记 `exhausted`（不再选用，避免同月反复重试）。定时任务仅在 `quota_reset_at` 之后才可能自动恢复；月中启用只能走管理后台「启用」（会先同步 `/usage`，仍为 0 则拒绝）
+- `429` → 冷却；`401/403/5xx/网络` → 累计失败 → `deprecated`
 - 策略：`most_remaining`（默认）/ `least_requests` / `round_robin` / `lru`
 - Cron：`0 * * * *`（单条；非到期任务内部跳过）
 

@@ -8,9 +8,13 @@ import * as tavilyClient from "./tavily-client.js";
 import {
   pickBestKey,
   addKey,
+  addKeys,
   deleteKey,
   listKeys,
+  getPoolStats,
   markExhausted,
+  isQuotaExhaustedError,
+  isKeySelectable,
   setCooldown,
   syncAllUsage,
   syncKeyUsage,
@@ -21,6 +25,7 @@ import {
   hasStaleUsage,
   recordSuccess,
   recordNetworkFailure,
+  recordKeyCall,
   reactivateKey,
   probeDeprecatedKeys,
   probeExhaustedKeys,
@@ -31,6 +36,7 @@ import {
   type LoadBalanceStrategy,
   type CostEndpoint,
   type PoolConfig,
+  type KeyCallMeta,
 } from "./key-pool.js";
 import { ADMIN_HTML } from "./admin-ui.js";
 
@@ -55,6 +61,46 @@ function toolToEndpoint(toolName: string): CostEndpoint {
   if (toolName.includes("map")) return "map";
   if (toolName.includes("research")) return "research";
   return "search";
+}
+
+/** Client-facing request context (not Worker egress IP to Tavily). */
+function extractClientMeta(req: Request): Pick<KeyCallMeta, "clientIp" | "colo" | "country" | "userAgent"> {
+  const cf = req.cf as
+    | {
+        colo?: string;
+        country?: string;
+      }
+    | undefined;
+  const forwarded = req.headers.get("x-forwarded-for");
+  const clientIp =
+    req.headers.get("cf-connecting-ip") ||
+    (forwarded ? forwarded.split(",")[0]?.trim() : "") ||
+    "";
+  return {
+    clientIp,
+    colo: cf?.colo ? String(cf.colo) : "",
+    country: cf?.country ? String(cf.country) : "",
+    userAgent: (req.headers.get("user-agent") || "").slice(0, 200),
+  };
+}
+
+function normalizeKeyList(body: {
+  apiKey?: string;
+  apiKeys?: string[];
+  keys?: string[];
+}): string[] {
+  const list: string[] = [];
+  if (Array.isArray(body.apiKeys)) list.push(...body.apiKeys);
+  if (Array.isArray(body.keys)) list.push(...body.keys);
+  if (typeof body.apiKey === "string" && body.apiKey.trim()) {
+    // Allow multiline / comma-separated single field.
+    const parts = body.apiKey
+      .split(/[\n,;]+/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    list.push(...parts);
+  }
+  return list;
 }
 
 function nowSecs(): number {
@@ -141,6 +187,7 @@ function isAdminApiPath(path: string): boolean {
   return (
     path === "/api/auth" ||
     path === "/api/settings" ||
+    path === "/api/stats" ||
     path === "/api/keys" ||
     path.startsWith("/api/keys/")
   );
@@ -209,7 +256,8 @@ app.post("/api/auth", (c) => {
 async function withKeyFallback(
   db: D1Database,
   toolName: string,
-  fn: (apiKey: string) => Promise<unknown>
+  fn: (apiKey: string) => Promise<unknown>,
+  clientMeta: Pick<KeyCallMeta, "clientIp" | "colo" | "country" | "userAgent"> = {}
 ): Promise<{ content: Array<{ type: "text"; text: string }>; isError?: boolean }> {
   const triedKeys = new Set<string>();
   const endpoint = toolToEndpoint(toolName);
@@ -233,15 +281,21 @@ async function withKeyFallback(
     try {
       const result = await fn(apiKey);
       await recordSuccess(db, apiKey, endpoint, tavilyClient.extractCreditsUsed(result));
+      await recordKeyCall(db, apiKey, {
+        endpoint: toolName,
+        status: "ok",
+        ...clientMeta,
+      });
       return {
         content: [{ type: "text", text: JSON.stringify(result, null, 2) }],
       };
     } catch (err: unknown) {
       const message = err instanceof Error ? err.message : String(err);
 
-      if (/Tavily API error 432/.test(message)) {
-        console.error(`[MCP] ${toolName} key ${maskKey(apiKey)} quota exhausted (432)`);
+      if (isQuotaExhaustedError(message)) {
+        console.error(`[MCP] ${toolName} key ${maskKey(apiKey)} quota exhausted — parked until next month`);
         await markExhausted(db, apiKey, message);
+        await recordKeyCall(db, apiKey, { endpoint: toolName, status: "quota_exhausted", ...clientMeta });
         continue;
       }
 
@@ -249,23 +303,31 @@ async function withKeyFallback(
         const cooldown = parseRetryAfter(message);
         console.error(`[MCP] ${toolName} key ${maskKey(apiKey)} rate limited (429), cooling for ${cooldown}s`);
         await setCooldown(db, apiKey, nowSecs() + cooldown);
+        await recordKeyCall(db, apiKey, { endpoint: toolName, status: "429", ...clientMeta });
         continue;
       }
 
       if (/Tavily API error (401|403)/.test(message)) {
         console.error(`[MCP] ${toolName} key ${maskKey(apiKey)} auth error`);
         await recordNetworkFailure(db, apiKey, message, "auth");
+        await recordKeyCall(db, apiKey, {
+          endpoint: toolName,
+          status: /403/.test(message) ? "403" : "401",
+          ...clientMeta,
+        });
         continue;
       }
 
       if (/Tavily API error 5\d\d/.test(message) || /fetch failed|network|timeout|Timed out/i.test(message)) {
         console.error(`[MCP] ${toolName} key ${maskKey(apiKey)} network/server error`);
         await recordNetworkFailure(db, apiKey, message, "network");
+        await recordKeyCall(db, apiKey, { endpoint: toolName, status: "network_error", ...clientMeta });
         continue;
       }
 
       // Unexpected errors: count as network failure, then surface to client.
       await recordNetworkFailure(db, apiKey, message, "network");
+      await recordKeyCall(db, apiKey, { endpoint: toolName, status: "error", ...clientMeta });
       return {
         content: [{ type: "text", text: `Error calling Tavily ${toolName}: ${message}` }],
         isError: true,
@@ -283,13 +345,17 @@ async function restWithKeyFallback(
   endpoint: string,
   method: "GET" | "POST",
   body?: Record<string, unknown>,
-  preferredKey?: string | null
+  preferredKey?: string | null,
+  clientMeta: Pick<KeyCallMeta, "clientIp" | "colo" | "country" | "userAgent"> = {}
 ): Promise<RestProxyResult> {
   const triedKeys = new Set<string>();
   const costEndpoint = tavilyClient.endpointFromPath(endpoint);
 
   while (true) {
-    let apiKey = preferredKey && !triedKeys.has(preferredKey) ? preferredKey : null;
+    let apiKey: string | null = null;
+    if (preferredKey && !triedKeys.has(preferredKey) && (await isKeySelectable(db, preferredKey))) {
+      apiKey = preferredKey;
+    }
     if (!apiKey) {
       apiKey = await pickBestKey(db);
     }
@@ -315,34 +381,40 @@ async function restWithKeyFallback(
       const message = err instanceof Error ? err.message : String(err);
       console.error(`[REST] key ${maskKey(apiKey)} network error: ${message}`);
       await recordNetworkFailure(db, apiKey, message, "network");
+      await recordKeyCall(db, apiKey, { endpoint, status: "network_error", ...clientMeta });
       continue;
     }
 
-    if (result.status === 432) {
-      console.error(`[REST] key ${maskKey(apiKey)} quota exhausted (432)`);
-      await markExhausted(db, apiKey, "upstream 432");
+    if (isQuotaExhaustedError(result.status, JSON.stringify(result.data))) {
+      console.error(`[REST] key ${maskKey(apiKey)} quota exhausted — parked until next month`);
+      await markExhausted(db, apiKey, `upstream ${result.status}`);
+      await recordKeyCall(db, apiKey, { endpoint, status: "quota_exhausted", ...clientMeta });
       continue;
     }
     if (result.status === 429) {
       const cooldown = parseRetryAfterHeader(result.retryAfter);
       console.error(`[REST] key ${maskKey(apiKey)} rate limited (429), cooling ${cooldown}s`);
       await setCooldown(db, apiKey, nowSecs() + cooldown);
+      await recordKeyCall(db, apiKey, { endpoint, status: "429", ...clientMeta });
       continue;
     }
     if (result.status === 401 || result.status === 403) {
       console.error(`[REST] key ${maskKey(apiKey)} auth error (${result.status})`);
       await recordNetworkFailure(db, apiKey, `upstream ${result.status}`, "auth");
+      await recordKeyCall(db, apiKey, { endpoint, status: String(result.status), ...clientMeta });
       continue;
     }
     if (result.status >= 500) {
       console.error(`[REST] key ${maskKey(apiKey)} server error (${result.status})`);
       await recordNetworkFailure(db, apiKey, `upstream ${result.status}`, "network");
+      await recordKeyCall(db, apiKey, { endpoint, status: String(result.status), ...clientMeta });
       continue;
     }
 
     if (result.status >= 200 && result.status < 300) {
       await recordSuccess(db, apiKey, costEndpoint, tavilyClient.extractCreditsUsed(result.data));
     }
+    await recordKeyCall(db, apiKey, { endpoint, status: String(result.status), ...clientMeta });
 
     return { ok: true, status: result.status, data: result.data, apiKey };
   }
@@ -351,7 +423,10 @@ async function restWithKeyFallback(
 // ---------------------------------------------------------------------------
 // MCP server — tool names match official remote MCP (underscore)
 // ---------------------------------------------------------------------------
-function createMcpServer(db: D1Database) {
+function createMcpServer(
+  db: D1Database,
+  clientMeta: Pick<KeyCallMeta, "clientIp" | "colo" | "country" | "userAgent"> = {}
+) {
   const server = new McpServer({
     name: "tavily-mcp",
     version: "1.0.0",
@@ -447,7 +522,7 @@ function createMcpServer(db: D1Database) {
         .describe("Only return results containing the exact phrase(s) in quotes in your query"),
     },
     async (params) =>
-      withKeyFallback(db, "tavily_search", (apiKey) => tavilyClient.search(apiKey, params))
+      withKeyFallback(db, "tavily_search", (apiKey) => tavilyClient.search(apiKey, params), clientMeta)
   );
 
   server.tool(
@@ -479,7 +554,7 @@ function createMcpServer(db: D1Database) {
         .describe("Max relevant chunks per source (1-5). Only when 'query' is provided."),
     },
     async (params) =>
-      withKeyFallback(db, "tavily_extract", (apiKey) => tavilyClient.extract(apiKey, params))
+      withKeyFallback(db, "tavily_extract", (apiKey) => tavilyClient.extract(apiKey, params), clientMeta)
   );
 
   server.tool(
@@ -560,7 +635,7 @@ function createMcpServer(db: D1Database) {
         .describe("Max relevant chunks per source (1-5). Only when 'instructions' provided."),
     },
     async (params) =>
-      withKeyFallback(db, "tavily_crawl", (apiKey) => tavilyClient.crawl(apiKey, params))
+      withKeyFallback(db, "tavily_crawl", (apiKey) => tavilyClient.crawl(apiKey, params), clientMeta)
   );
 
   server.tool(
@@ -613,7 +688,7 @@ function createMcpServer(db: D1Database) {
         .describe("Whether to return external links in the final response"),
     },
     async (params) =>
-      withKeyFallback(db, "tavily_map", (apiKey) => tavilyClient.map(apiKey, params))
+      withKeyFallback(db, "tavily_map", (apiKey) => tavilyClient.map(apiKey, params), clientMeta)
   );
 
   server.tool(
@@ -630,14 +705,19 @@ function createMcpServer(db: D1Database) {
         ),
     },
     async (params) =>
-      withKeyFallback(db, "tavily_research", async (apiKey) => {
-        const result = await tavilyClient.researchAndWait(apiKey, params);
-        const maybeId = (result as { request_id?: string }).request_id;
-        if (maybeId) {
-          await rememberResearchOwner(db, maybeId, apiKey);
-        }
-        return result;
-      })
+      withKeyFallback(
+        db,
+        "tavily_research",
+        async (apiKey) => {
+          const result = await tavilyClient.researchAndWait(apiKey, params);
+          const maybeId = (result as { request_id?: string }).request_id;
+          if (maybeId) {
+            await rememberResearchOwner(db, maybeId, apiKey);
+          }
+          return result;
+        },
+        clientMeta
+      )
   );
 
   return server;
@@ -648,7 +728,7 @@ function createMcpServer(db: D1Database) {
 // ---------------------------------------------------------------------------
 async function handleMcp(c: Context<{ Bindings: Env }>) {
   const { req, res } = toReqRes(c.req.raw);
-  const server = createMcpServer(c.env.DB);
+  const server = createMcpServer(c.env.DB, extractClientMeta(c.req.raw));
 
   try {
     const transport = new StreamableHTTPServerTransport({
@@ -699,7 +779,8 @@ async function handleRestPost(c: Context<{ Bindings: Env }>, endpoint: string) {
     body = {};
   }
 
-  const result = await restWithKeyFallback(c.env.DB, endpoint, "POST", body);
+  const clientMeta = extractClientMeta(c.req.raw);
+  const result = await restWithKeyFallback(c.env.DB, endpoint, "POST", body, null, clientMeta);
   if (!result.ok) {
     return c.json(result.data, result.status as 503);
   }
@@ -728,7 +809,8 @@ app.get("/research/:requestId", async (c) => {
     `/research/${encodeURIComponent(requestId)}`,
     "GET",
     undefined,
-    owner
+    owner,
+    extractClientMeta(c.req.raw)
   );
   if (!result.ok) {
     return c.json(result.data, result.status as 503);
@@ -763,12 +845,36 @@ app.get("/usage", async (c) => {
 // ---------------------------------------------------------------------------
 app.post("/api/keys", async (c) => {
   try {
-    const body = await c.req.json<{ apiKey: string; note?: string }>();
-    if (!body.apiKey) {
-      return c.json({ error: "Missing 'apiKey' in request body" }, 400);
+    const body = (await c.req.json()) as {
+      apiKey?: string;
+      apiKeys?: string[];
+      keys?: string[];
+      note?: string;
+    };
+    const list = normalizeKeyList(body);
+    if (list.length === 0) {
+      return c.json({ error: "Missing apiKey / apiKeys / keys" }, 400);
     }
-    const info = await addKey(c.env.DB, body.apiKey, body.note);
-    return c.json({ success: true, key: info });
+
+    if (list.length === 1) {
+      const info = await addKey(c.env.DB, list[0], body.note);
+      return c.json({
+        success: true,
+        added: 1,
+        skipped: 0,
+        key: info,
+        keys: await listKeys(c.env.DB),
+      });
+    }
+
+    const result = await addKeys(c.env.DB, list, body.note || "");
+    return c.json({
+      success: true,
+      added: result.added.length,
+      skipped: result.skipped.length,
+      results: result,
+      keys: await listKeys(c.env.DB),
+    });
   } catch (err: unknown) {
     const message = err instanceof Error ? err.message : String(err);
     return c.json({ error: message }, 500);
@@ -849,6 +955,16 @@ app.get("/api/settings", async (c) => {
       strategies: LOAD_BALANCE_STRATEGIES,
       usageSyncIntervalPresets: USAGE_SYNC_INTERVAL_PRESETS,
     });
+  } catch (err: unknown) {
+    const message = err instanceof Error ? err.message : String(err);
+    return c.json({ error: message }, 500);
+  }
+});
+
+app.get("/api/stats", async (c) => {
+  try {
+    const stats = await getPoolStats(c.env.DB);
+    return c.json({ stats });
   } catch (err: unknown) {
     const message = err instanceof Error ? err.message : String(err);
     return c.json({ error: message }, 500);

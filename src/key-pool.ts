@@ -61,6 +61,11 @@ export interface PoolConfig {
 export type SyncUsageOptions = {
   force?: boolean;
   minAgeSecs?: number;
+  /**
+   * Admin enable only. Without this, exhausted keys stay exhausted until
+   * quota_reset_at (monthly probe), even if /usage briefly reports credits.
+   */
+  allowReviveExhausted?: boolean;
 };
 
 export type SyncAllResult = {
@@ -100,7 +105,25 @@ export interface KeyInfo {
   addedAt: number;
   statusChangedAt: number;
   deprecatedAt: number;
+  /** Unix seconds of last upstream attempt (success or failure). */
+  lastCallAt: number;
+  lastCallEndpoint: string;
+  lastCallStatus: string;
+  /** Caller IP of this proxy (CF-Connecting-IP), not Worker egress to Tavily. */
+  lastClientIp: string;
+  lastColo: string;
+  lastCountry: string;
+  lastUserAgent: string;
 }
+
+export type KeyCallMeta = {
+  endpoint: string;
+  status: string;
+  clientIp?: string;
+  colo?: string;
+  country?: string;
+  userAgent?: string;
+};
 
 type KeyRow = {
   api_key: string;
@@ -128,6 +151,13 @@ type KeyRow = {
   added_at: number;
   status_changed_at: number;
   deprecated_at: number;
+  last_call_at?: number;
+  last_call_endpoint?: string;
+  last_call_status?: string;
+  last_client_ip?: string;
+  last_colo?: string;
+  last_country?: string;
+  last_user_agent?: string;
 };
 
 type SettingsRow = {
@@ -248,13 +278,20 @@ function rowToKey(row: KeyRow): KeyInfo {
     addedAt: row.added_at || 0,
     statusChangedAt: row.status_changed_at || 0,
     deprecatedAt: row.deprecated_at || 0,
+    lastCallAt: row.last_call_at || 0,
+    lastCallEndpoint: row.last_call_endpoint || "",
+    lastCallStatus: row.last_call_status || "",
+    lastClientIp: row.last_client_ip || "",
+    lastColo: row.last_colo || "",
+    lastCountry: row.last_country || "",
+    lastUserAgent: row.last_user_agent || "",
   };
 }
 
 function settingsFromRow(row: SettingsRow | null): PoolConfig {
   const base = defaultPoolConfig();
   if (!row) return base;
-  return {
+    return {
     strategy: asStrategy(row.strategy),
     rrIndex: clampPositiveInt(row.rr_index, 0),
     usageSyncIntervalSecs: clampUsageSyncIntervalSecs(row.usage_sync_interval_secs),
@@ -431,6 +468,118 @@ export async function listKeys(db: D1Database): Promise<KeyInfo[]> {
   return (result.results || []).map(rowToKey);
 }
 
+function bumpCount(map: Record<string, number>, key: string, by = 1) {
+  const k = key || "unknown";
+  map[k] = (map[k] || 0) + by;
+}
+
+/** Aggregates for admin charts (external pool view + upstream key distributions). */
+export function buildPoolStats(keys: KeyInfo[]) {
+  const now = nowSecs();
+  const status: Record<string, number> = {
+    active: 0,
+    cooling: 0,
+    exhausted: 0,
+    deprecated: 0,
+  };
+  const byMaskRemaining: Array<{ mask: string; remaining: number; usage: number; picks: number }> = [];
+  const endpointUsage = {
+    search: 0,
+    extract: 0,
+    crawl: 0,
+    map: 0,
+    research: 0,
+  };
+  const lastEndpoint: Record<string, number> = {};
+  const lastStatus: Record<string, number> = {};
+  const lastColo: Record<string, number> = {};
+  const lastCountry: Record<string, number> = {};
+  const failureBuckets: Record<string, number> = { "0": 0, "1-2": 0, "3+": 0 };
+
+  let creditLimit = 0;
+  let creditUsage = 0;
+  let creditRemaining = 0;
+  let requestCount = 0;
+  let healthy = 0;
+
+  for (const k of keys) {
+    creditLimit += k.creditLimit || 0;
+    creditUsage += k.creditUsage || 0;
+    creditRemaining += k.creditRemaining || 0;
+    requestCount += k.requestCount || 0;
+    endpointUsage.search += k.searchUsage || 0;
+    endpointUsage.extract += k.extractUsage || 0;
+    endpointUsage.crawl += k.crawlUsage || 0;
+    endpointUsage.map += k.mapUsage || 0;
+    endpointUsage.research += k.researchUsage || 0;
+
+    if (k.status === "deprecated") status.deprecated += 1;
+    else if (k.status === "exhausted") status.exhausted += 1;
+    else if (k.status === "active" && k.cooldownUntil > now) status.cooling += 1;
+    else if (k.status === "active") {
+      status.active += 1;
+      healthy += 1;
+    }
+
+    const fails = k.consecutiveNetworkFailures || 0;
+    if (fails <= 0) failureBuckets["0"] += 1;
+    else if (fails <= 2) failureBuckets["1-2"] += 1;
+    else failureBuckets["3+"] += 1;
+
+    byMaskRemaining.push({
+      mask: k.mask,
+      remaining: k.creditRemaining || 0,
+      usage: k.creditUsage || 0,
+      picks: k.requestCount || 0,
+    });
+
+    if (k.lastCallEndpoint) bumpCount(lastEndpoint, k.lastCallEndpoint);
+    if (k.lastCallStatus) bumpCount(lastStatus, normalizeLastStatus(k.lastCallStatus));
+    if (k.lastColo) bumpCount(lastColo, k.lastColo);
+    if (k.lastCountry) bumpCount(lastCountry, k.lastCountry);
+  }
+
+  byMaskRemaining.sort((a, b) => b.remaining - a.remaining);
+
+  return {
+    external: {
+      keyCount: keys.length,
+      healthy,
+      creditLimit,
+      creditUsage,
+      creditRemaining,
+      requestCount,
+      endpointUsage,
+    },
+    upstream: {
+      status,
+      failureBuckets,
+      byKey: byMaskRemaining,
+      lastEndpoint,
+      lastStatus,
+      lastColo,
+      lastCountry,
+    },
+  };
+}
+
+/** Collapse noisy HTTP statuses into a few ops-friendly buckets. */
+function normalizeLastStatus(raw: string): string {
+  const s = String(raw || "").trim().toLowerCase();
+  if (!s) return "unknown";
+  if (s === "ok" || s === "200" || s === "201" || s === "202") return "ok";
+  if (s === "429" || s === "rate_limit") return "429";
+  if (s === "432" || s === "402" || s === "quota_exhausted" || s === "quota") return "quota";
+  if (s === "401" || s === "403" || s === "auth") return "auth";
+  if (s === "network_error" || s === "error" || /^5\d\d$/.test(s)) return "error";
+  if (/^\d{3}$/.test(s)) return s;
+  return s.slice(0, 24);
+}
+
+export async function getPoolStats(db: D1Database) {
+  return buildPoolStats(await listKeys(db));
+}
+
 export async function addKey(db: D1Database, apiKey: string, note = ""): Promise<KeyInfo> {
   const trimmed = apiKey.trim();
   if (!trimmed) throw new Error("apiKey is required");
@@ -460,8 +609,10 @@ export async function addKey(db: D1Database, apiKey: string, note = ""): Promise
         plan_name, request_count, consecutive_network_failures,
         cooldown_until, quota_reset_at, last_used_at, credit_synced_at,
         last_error, last_error_type, last_sync_error,
-        added_at, status_changed_at, deprecated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 0, ?, 0, ?, '', 'none', ?, ?, ?, 0)`
+        added_at, status_changed_at, deprecated_at,
+        last_call_at, last_call_endpoint, last_call_status,
+        last_client_ip, last_colo, last_country, last_user_agent
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 0, ?, 0, ?, '', 'none', ?, ?, ?, 0, 0, '', '', '', '', '', '')`
     )
     .bind(
       trimmed,
@@ -488,6 +639,72 @@ export async function addKey(db: D1Database, apiKey: string, note = ""): Promise
   const row = await getKeyRow(db, trimmed);
   if (!row) throw new Error("Failed to add key");
   return rowToKey(row);
+}
+
+export type AddKeysResult = {
+  added: KeyInfo[];
+  skipped: Array<{ apiKey: string; mask: string; reason: string }>;
+};
+
+/** Add many keys; continues on per-key errors (duplicate / empty). */
+export async function addKeys(
+  db: D1Database,
+  apiKeys: string[],
+  note = ""
+): Promise<AddKeysResult> {
+  const added: KeyInfo[] = [];
+  const skipped: AddKeysResult["skipped"] = [];
+  const seen = new Set<string>();
+
+  for (const raw of apiKeys) {
+    const trimmed = String(raw || "").trim();
+    if (!trimmed) continue;
+    if (seen.has(trimmed)) {
+      skipped.push({ apiKey: trimmed, mask: maskKey(trimmed), reason: "duplicate in request" });
+      continue;
+    }
+    seen.add(trimmed);
+    try {
+      added.push(await addKey(db, trimmed, note));
+    } catch (err) {
+      const reason = err instanceof Error ? err.message : String(err);
+      skipped.push({ apiKey: trimmed, mask: maskKey(trimmed), reason });
+    }
+  }
+
+  return { added, skipped };
+}
+
+/** Record last call context for a pool key (client IP / colo / endpoint / status). */
+export async function recordKeyCall(
+  db: D1Database,
+  apiKey: string,
+  meta: KeyCallMeta
+): Promise<void> {
+  const now = nowSecs();
+  await db
+    .prepare(
+      `UPDATE keys SET
+        last_call_at = ?,
+        last_call_endpoint = ?,
+        last_call_status = ?,
+        last_client_ip = ?,
+        last_colo = ?,
+        last_country = ?,
+        last_user_agent = ?
+      WHERE api_key = ?`
+    )
+    .bind(
+      now,
+      (meta.endpoint || "").slice(0, 80),
+      (meta.status || "").slice(0, 40),
+      (meta.clientIp || "").slice(0, 80),
+      (meta.colo || "").slice(0, 16),
+      (meta.country || "").slice(0, 8),
+      (meta.userAgent || "").slice(0, 200),
+      apiKey
+    )
+    .run();
 }
 
 export async function deleteKey(db: D1Database, apiKey: string): Promise<void> {
@@ -587,8 +804,33 @@ export async function pickBestKey(db: D1Database): Promise<string | null> {
   return chosen.apiKey;
 }
 
+/** True when upstream indicates monthly quota / credits are exhausted. */
+export function isQuotaExhaustedError(statusOrMessage: number | string, detail = ""): boolean {
+  if (typeof statusOrMessage === "number") {
+    if (statusOrMessage === 432) return true;
+    // Some gateways map payment/quota issues to 402.
+    if (statusOrMessage === 402) return true;
+    const text = `${statusOrMessage} ${detail}`;
+    return isQuotaExhaustedError(text);
+  }
+  const text = String(statusOrMessage || "");
+  if (/Tavily API error 432\b/.test(text) || /\b432\b/.test(text) && /quota|credit|limit|exceed/i.test(text)) {
+    return true;
+  }
+  if (/Tavily API error 402\b/.test(text)) return true;
+  return /quota.?exceed|exceeded?.{0,40}(credit|quota|limit)|insufficient.?credit|no .+ credits? left|out of credits?|credit.?limit|plan.?limit.?reached/i.test(
+    text
+  );
+}
+
 export async function markExhausted(db: D1Database, apiKey: string, message = ""): Promise<void> {
   const now = nowSecs();
+  const row = await getKeyRow(db, apiKey);
+  // Keep the first monthly reset timestamp if already exhausted this cycle.
+  const resetAt =
+    row?.status === "exhausted" && row.quota_reset_at > now
+      ? row.quota_reset_at
+      : nextMonthStartUtcSecs(now);
   await db
     .prepare(
       `UPDATE keys SET
@@ -600,8 +842,19 @@ export async function markExhausted(db: D1Database, apiKey: string, message = ""
         credit_remaining = 0
       WHERE api_key = ?`
     )
-    .bind(now, nextMonthStartUtcSecs(now), message.slice(0, 300), apiKey)
+    .bind(now, resetAt, message.slice(0, 300), apiKey)
     .run();
+}
+
+/** Whether a key may be selected for proxy traffic right now. */
+export async function isKeySelectable(db: D1Database, apiKey: string): Promise<boolean> {
+  const row = await getKeyRow(db, apiKey);
+  if (!row) return false;
+  const now = nowSecs();
+  if (row.status !== "active") return false;
+  if ((row.cooldown_until || 0) > now) return false;
+  if ((row.credit_limit || 0) > 0 && (row.credit_remaining || 0) <= 0) return false;
+  return true;
 }
 
 export async function setCooldown(db: D1Database, apiKey: string, cooldownUntil: number): Promise<void> {
@@ -722,8 +975,42 @@ export async function recordSuccess(
   return updated ? rowToKey(updated) : null;
 }
 
+/**
+ * Admin-only enable. Syncs /usage first; refuses to enable exhausted keys that
+ * still have zero remaining credits (avoids same-month retry storms).
+ * Automatic monthly revive is handled by probeExhaustedKeys near quota_reset_at.
+ */
 export async function reactivateKey(db: D1Database, apiKey: string): Promise<KeyInfo> {
+  const existing = await getKeyRow(db, apiKey);
+  if (!existing) throw new Error("Key not found");
+
+  let syncFailed = false;
+  try {
+    await syncKeyUsage(db, apiKey, { force: true, allowReviveExhausted: true });
+  } catch {
+    syncFailed = true;
+  }
+
+  const afterSync = await getKeyRow(db, apiKey);
+  if (!afterSync) throw new Error("Key not found");
+
+  const limit = afterSync.credit_limit || 0;
+  const remaining = afterSync.credit_remaining || 0;
+  if (!syncFailed && limit > 0 && remaining <= 0) {
+    await markExhausted(
+      db,
+      apiKey,
+      afterSync.last_error || "no remaining credits this month"
+    );
+    throw new Error(
+      "Key still has no remaining credits this month. It stays exhausted until the next UTC month reset (or after credits are added on Tavily)."
+    );
+  }
+
   const now = nowSecs();
+  // If /usage could not be reached, give admin override a single selectable unit
+  // so the key can be tried; another 432 will park it for the month again.
+  const ensureSelectable = syncFailed && limit > 0 && remaining <= 0 ? 1 : 0;
   await db
     .prepare(
       `UPDATE keys SET
@@ -732,11 +1019,13 @@ export async function reactivateKey(db: D1Database, apiKey: string): Promise<Key
         deprecated_at = 0,
         consecutive_network_failures = 0,
         cooldown_until = 0,
+        quota_reset_at = 0,
+        credit_remaining = CASE WHEN ? THEN MAX(credit_remaining, 1) ELSE credit_remaining END,
         last_error = '',
         last_error_type = 'none'
       WHERE api_key = ?`
     )
-    .bind(now, apiKey)
+    .bind(now, ensureSelectable, apiKey)
     .run();
   const row = await getKeyRow(db, apiKey);
   if (!row) throw new Error("Key not found");
@@ -783,6 +1072,32 @@ export async function syncKeyUsage(
     const fields = applyUsageFields(snap, now);
     // Don't overwrite deprecated unless force revive path sets status explicitly.
     const keepDeprecated = row.status === "deprecated" && !opts.force;
+
+    // Exhausted keys stay parked until monthly reset (probe) or admin enable.
+    // Soft/force sync may refresh credit numbers but must not reopen this month.
+    const exhaustedLocked =
+      row.status === "exhausted" &&
+      (row.quota_reset_at || 0) > now &&
+      !opts.allowReviveExhausted;
+
+    let nextStatus = fields.status;
+    let nextQuotaReset = fields.quota_reset_at;
+    let keepStatus = keepDeprecated;
+    let keepQuotaReset = keepDeprecated;
+
+    if (exhaustedLocked) {
+      nextStatus = "exhausted";
+      nextQuotaReset = row.quota_reset_at;
+      keepStatus = true;
+      keepQuotaReset = true;
+    } else if (fields.status === "exhausted") {
+      nextStatus = "exhausted";
+      nextQuotaReset =
+        row.status === "exhausted" && (row.quota_reset_at || 0) > now
+          ? row.quota_reset_at
+          : fields.quota_reset_at || nextMonthStartUtcSecs(now);
+    }
+
     await db
       .prepare(
         `UPDATE keys SET
@@ -791,7 +1106,8 @@ export async function syncKeyUsage(
           plan_name = ?, credit_synced_at = ?, last_sync_error = '',
           status = CASE WHEN ? THEN status ELSE ? END,
           status_changed_at = CASE WHEN ? THEN status_changed_at ELSE ? END,
-          quota_reset_at = CASE WHEN ? THEN quota_reset_at ELSE ? END
+          quota_reset_at = CASE WHEN ? THEN quota_reset_at ELSE ? END,
+          last_error_type = CASE WHEN ? THEN 'quota' ELSE last_error_type END
         WHERE api_key = ?`
       )
       .bind(
@@ -805,12 +1121,13 @@ export async function syncKeyUsage(
         fields.research_usage,
         fields.plan_name,
         fields.credit_synced_at,
-        keepDeprecated ? 1 : 0,
-        fields.status,
-        keepDeprecated ? 1 : 0,
+        keepStatus ? 1 : 0,
+        nextStatus,
+        keepStatus ? 1 : 0,
         now,
-        keepDeprecated ? 1 : 0,
-        fields.quota_reset_at,
+        keepQuotaReset ? 1 : 0,
+        nextQuotaReset,
+        nextStatus === "exhausted" ? 1 : 0,
         apiKey
       )
       .run();
@@ -820,7 +1137,7 @@ export async function syncKeyUsage(
       .prepare(`UPDATE keys SET last_sync_error = ? WHERE api_key = ?`)
       .bind(message, apiKey)
       .run();
-    if (/Tavily API error 432/.test(message)) {
+    if (isQuotaExhaustedError(message)) {
       await markExhausted(db, apiKey, message);
     }
   }

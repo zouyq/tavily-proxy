@@ -55,7 +55,39 @@ curl -X POST 'https://your-worker.workers.dev/search' \
   -d '{"query":"latest AI news","max_results":5}'
 ```
 
-**Admin**: open `/admin`, sign in with `ADMIN_KEY`, add `tvly-...` keys.
+**Admin**: open `/admin`, sign in with `ADMIN_KEY`, add upstream `tvly-...` keys. The console supports **EN / 中文** and collapses Analytics until you expand it.
+
+## Multiple upstream API keys
+
+Clients always use **one** proxy token (`API_TOKEN`). Upstream Tavily keys live in the **D1 key pool** (not in Wrangler secrets).
+
+**Admin UI (recommended)**
+
+1. Open `/admin` → sign in with `ADMIN_KEY`
+2. Under **Add keys**, paste many keys:
+   - one per line, or
+   - comma / semicolon separated, or
+   - JSON array: `["tvly-aaa","tvly-bbb"]`
+3. Optional shared note → **Add**
+4. Pick a load-balancing strategy under **Load balancing** and save
+
+**Admin API**
+
+```bash
+# single
+curl -X POST 'https://your-worker.workers.dev/api/keys' \
+  -H 'x-admin-key: YOUR_ADMIN_KEY' \
+  -H 'Content-Type: application/json' \
+  -d '{"apiKey":"tvly-...","note":"acct-1"}'
+
+# batch
+curl -X POST 'https://your-worker.workers.dev/api/keys' \
+  -H 'x-admin-key: YOUR_ADMIN_KEY' \
+  -H 'Content-Type: application/json' \
+  -d '{"apiKeys":["tvly-a","tvly-b","tvly-c"],"note":"batch"}'
+```
+
+`keys` is accepted as an alias of `apiKeys`. Duplicates are skipped. The pool then balances across healthy keys (`most_remaining` by default).
 
 ## Deploy
 
@@ -82,7 +114,8 @@ npm run dev
 
 - Healthy keys: `active`, not cooling, remaining credits; prefer zero consecutive network failures
 - On success: debit from response cost fields when present, else admin defaults; hit zero → `exhausted` (reset next UTC month start)
-- `432` → exhausted; `429` → cooldown; `401/403/5xx/network` → failure counter → `deprecated`
+- Quota / `432` → `exhausted` for the rest of the UTC month (not selected again; no same-month auto-retry). Monthly cron may revive only after `quota_reset_at`; mid-month enable is **admin only** (Enable button syncs `/usage` and refuses if still zero)
+- `429` → cooldown; `401/403/5xx/network` → failure counter → `deprecated`
 - Strategies: `most_remaining` (default) / `least_requests` / `round_robin` / `lru`
 - Cron: single `0 * * * *` (jobs skip when not due)
 
