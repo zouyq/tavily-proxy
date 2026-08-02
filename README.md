@@ -1,32 +1,34 @@
 # Tavily-Proxy
 
-基于 Cloudflare Workers + D1 的 [Tavily](https://tavily.com) **MCP / REST** 代理，支持多 Key 池、本地扣额度与失败隔离。
+**English** | [中文](README.zh-CN.md)
 
-仓库：[github.com/zouyq/tavily-proxy](https://github.com/zouyq/tavily-proxy)
+Cloudflare Workers + D1 drop-in proxy for [Tavily](https://tavily.com) **MCP / REST**, with a multi-key pool, local credit deduction, and failure isolation.
 
-## 功能
+Repo: [github.com/zouyq/tavily-proxy](https://github.com/zouyq/tavily-proxy)
 
-- 官方兼容工具名与 REST 路径（`tavily_search` 等）
-- **API_TOKEN**（客户端）与 **ADMIN_KEY**（管理后台）分离
-- Key 池存 **D1**：负载均衡、成功扣费、网络失败废弃、额度耗尽隔离
-- 每小时 Cron：探测废弃 / 临近重置的耗尽 Key；UTC 0 点软同步额度
-- `GET /` 仅返回 `ok`
+## Features
 
-## 鉴权
+- Official-compatible tool names and REST paths (`tavily_search`, …)
+- Separate **API_TOKEN** (clients) and **ADMIN_KEY** (admin)
+- Key pool in **D1**: load balancing, success-time debit, network deprecation, quota exhaustion
+- Hourly Cron: probe deprecated / near-reset exhausted keys; soft usage sync at 00:00 UTC
+- `GET /` returns plain `ok`
 
-| Secret | 用途 |
-|--------|------|
-| `API_TOKEN` | MCP / REST 客户端（可当作官方 `tavilyApiKey`） |
-| `ADMIN_KEY` | `/admin` 与 `/api/*` 管理接口 |
+## Auth
 
-二者必须不同。未设置 `API_TOKEN` 时可用旧名 `AUTH_KEY` 作为客户端令牌。
+| Secret | Used for |
+|--------|----------|
+| `API_TOKEN` | MCP / REST clients (drop-in for official `tavilyApiKey`) |
+| `ADMIN_KEY` | `/admin` and `/api/*` |
+
+Use different values. If `API_TOKEN` is unset, legacy `AUTH_KEY` still works as the client token.
 
 ```bash
 npx wrangler secret put API_TOKEN
 npx wrangler secret put ADMIN_KEY
 ```
 
-## 快速使用
+## Quick start
 
 **MCP**
 
@@ -53,21 +55,21 @@ curl -X POST 'https://your-worker.workers.dev/search' \
   -d '{"query":"latest AI news","max_results":5}'
 ```
 
-**管理后台**：打开 `/admin`，用 `ADMIN_KEY` 登录，添加 `tvly-...` Key。
+**Admin**: open `/admin`, sign in with `ADMIN_KEY`, add `tvly-...` keys.
 
-## 部署
+## Deploy
 
 [![Deploy to Cloudflare Workers](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/zouyq/tavily-proxy)
 
-1. 创建 D1，写入 `wrangler.toml` 的 `database_id`，绑定名 `DB`
+1. Create D1, set `database_id` in `wrangler.toml`, binding name `DB`
 2. `npx wrangler d1 migrations apply tavily-proxy-db --remote`
-3. 设置 `API_TOKEN` / `ADMIN_KEY` 后 `npx wrangler deploy`
-4. 打开 `/admin` 添加上游 Key
+3. Put secrets, then `npx wrangler deploy`
+4. Open `/admin` and add upstream keys
 
-本地：
+Local:
 
 ```bash
-# .dev.vars（勿提交）
+# .dev.vars (do not commit)
 API_TOKEN=...
 ADMIN_KEY=...
 
@@ -76,18 +78,34 @@ npx wrangler d1 migrations apply tavily-proxy-db --local
 npm run dev
 ```
 
-## 池与策略（摘要）
+## Pool & strategies (summary)
 
-- 健康 Key：`active`、未冷却、有剩余额度；优先无连续网络失败的 Key
-- 成功：优先按响应消耗字段扣费，否则用后台默认成本；扣尽 → `exhausted`（下月 UTC 1 日重置）
-- `432` → 额度耗尽；`429` → 冷却；`401/403/5xx/网络` → 累计失败 → `deprecated`
-- 策略：`most_remaining`（默认）/ `least_requests` / `round_robin` / `lru`
-- Cron：`0 * * * *`（单条；非到期任务内部跳过）
+- Healthy keys: `active`, not cooling, remaining credits; prefer zero consecutive network failures
+- On success: debit from response cost fields when present, else admin defaults; hit zero → `exhausted` (reset next UTC month start)
+- `432` → exhausted; `429` → cooldown; `401/403/5xx/network` → failure counter → `deprecated`
+- Strategies: `most_remaining` (default) / `least_requests` / `round_robin` / `lru`
+- Cron: single `0 * * * *` (jobs skip when not due)
 
-## 接口
+## Outbound IP / upstream risk control
 
-| 鉴权 | 路径 |
-|------|------|
-| 公开 | `GET /`、`GET /admin` |
-| `ADMIN_KEY` | `/api/keys*`、`/api/settings` |
-| `API_TOKEN` | `POST /mcp`、`POST /search|extract|crawl|map|research`、`GET /research/:id`、`GET /usage` |
+Workers `fetch()` to Tavily exits via **Cloudflare’s shared egress**, not a fixed IP you control. Traffic may leave from different Cloudflare IPs (by colo / time). There is **no Workers setting** to pin or rotate a dedicated egress IP on the standard plan.
+
+Practical mitigations already in this proxy:
+
+- Multi-key pool + load balancing (avoid hammering one key)
+- Staggered `/usage` sync (serial + gaps)
+- Cooldown on `429`, deprecate flaky keys
+
+If an upstream blocks Cloudflare shared IPs, options outside Workers:
+
+- Front Tavily with your own **fixed-IP proxy / VPS** and point the Worker at that hop
+- Ask Tavily (enterprise) about allowlisting / higher limits
+- Lower QPS and key churn in admin settings
+
+## API
+
+| Auth | Paths |
+|------|--------|
+| Public | `GET /`, `GET /admin` |
+| `ADMIN_KEY` | `/api/keys*`, `/api/settings` |
+| `API_TOKEN` | `POST /mcp`, `POST /search\|extract\|crawl\|map\|research`, `GET /research/:id`, `GET /usage` |
