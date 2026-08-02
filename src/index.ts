@@ -1,0 +1,879 @@
+import { Hono } from "hono";
+import type { Context } from "hono";
+import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
+import { toFetchResponse, toReqRes } from "fetch-to-node";
+import { z } from "zod";
+import * as tavilyClient from "./tavily-client.js";
+import {
+  pickBestKey,
+  addKey,
+  deleteKey,
+  listKeys,
+  markExhausted,
+  setCooldown,
+  syncAllUsage,
+  syncKeyUsage,
+  maskKey,
+  getPoolConfig,
+  setPoolConfig,
+  resetRequestCounts,
+  hasStaleUsage,
+  LOAD_BALANCE_STRATEGIES,
+  USAGE_SYNC_INTERVAL_PRESETS,
+  type LoadBalanceStrategy,
+} from "./key-pool.js";
+import { ADMIN_HTML } from "./admin-ui.js";
+
+type Env = {
+  KV: KVNamespace;
+  /** Client-facing API token for MCP/REST (drop-in for tavilyApiKey / Bearer). */
+  API_TOKEN?: string;
+  /** Admin-only secret for /admin API routes. Never reuse API_TOKEN here. */
+  ADMIN_KEY?: string;
+  /** @deprecated Prefer API_TOKEN. Kept as fallback for existing deployments. */
+  AUTH_KEY?: string;
+};
+
+/** Fallback cooldown when Retry-After is missing/not parseable. */
+const DEFAULT_COOLDOWN_SECS = 60;
+/** Cap a single 429 cooldown so a long Retry-After cannot sideline a key forever. */
+const MAX_COOLDOWN_SECS = 3600;
+/** Bind research request_id → pool key so GET /research/:id uses the same upstream key. */
+const RESEARCH_OWNER_PREFIX = "research-owner:";
+const RESEARCH_OWNER_TTL_SECS = 60 * 60;
+
+function nowSecs(): number {
+  return Math.floor(Date.now() / 1000);
+}
+
+function parseRetryAfter(message: string): number {
+  const match = /retry-after:\s*(\d+)/.exec(message);
+  if (match) {
+    const secs = Number(match[1]);
+    if (Number.isFinite(secs) && secs >= 0) {
+      return Math.min(MAX_COOLDOWN_SECS, Math.round(secs));
+    }
+  }
+  return DEFAULT_COOLDOWN_SECS;
+}
+
+function parseRetryAfterHeader(value: string | null): number {
+  if (!value) return DEFAULT_COOLDOWN_SECS;
+  const secs = Number(value);
+  if (Number.isFinite(secs) && secs >= 0) {
+    return Math.min(MAX_COOLDOWN_SECS, Math.round(secs));
+  }
+  return DEFAULT_COOLDOWN_SECS;
+}
+
+function bearerToken(c: Context<{ Bindings: Env }>): string | null {
+  const auth = c.req.header("authorization");
+  if (!auth) return null;
+  const match = /^Bearer\s+(.+)$/i.exec(auth.trim());
+  return match?.[1]?.trim() || null;
+}
+
+/**
+ * Client credential for MCP/REST (official-compatible):
+ *   Authorization: Bearer <token>
+ *   ?tavilyApiKey=<token>
+ *   x-api-key: <token>
+ */
+function extractApiToken(c: Context<{ Bindings: Env }>): string | null {
+  const fromBearer = bearerToken(c);
+  if (fromBearer) return fromBearer;
+
+  const queryKey = c.req.query("tavilyApiKey");
+  if (queryKey?.trim()) return queryKey.trim();
+
+  const headerKey = c.req.header("x-api-key");
+  if (headerKey?.trim()) return headerKey.trim();
+
+  return null;
+}
+
+/**
+ * Admin credential. Prefer dedicated header so a stray Bearer/API token
+ * cannot accidentally satisfy (or confuse) admin auth.
+ *   x-admin-key: <token>
+ *   Authorization: Bearer <token>
+ *   x-api-key: <token>
+ */
+function extractAdminToken(c: Context<{ Bindings: Env }>): string | null {
+  const adminHeader = c.req.header("x-admin-key");
+  if (adminHeader?.trim()) return adminHeader.trim();
+
+  const fromBearer = bearerToken(c);
+  if (fromBearer) return fromBearer;
+
+  const headerKey = c.req.header("x-api-key");
+  if (headerKey?.trim()) return headerKey.trim();
+
+  return null;
+}
+
+function getApiToken(env: Env): string {
+  return (env.API_TOKEN || env.AUTH_KEY || "").trim();
+}
+
+function getAdminKey(env: Env): string {
+  // Prefer ADMIN_KEY; fall back to AUTH_KEY only when ADMIN_KEY is absent
+  // so older single-secret deployments can still open the console.
+  return (env.ADMIN_KEY || env.AUTH_KEY || "").trim();
+}
+
+function isAdminApiPath(path: string): boolean {
+  return (
+    path === "/api/auth" ||
+    path === "/api/settings" ||
+    path === "/api/keys" ||
+    path.startsWith("/api/keys/")
+  );
+}
+
+function unauthorizedAdmin() {
+  // Keep public errors generic — do not name secret env vars.
+  return { error: "Unauthorized" };
+}
+
+const app = new Hono<{ Bindings: Env }>();
+
+// ---------------------------------------------------------------------------
+// Auth middleware
+//   Public: GET /, GET /admin (HTML shell only)
+//   Admin API (/api/auth, /api/keys*): ADMIN_KEY (fallback AUTH_KEY)
+//   MCP + REST: API_TOKEN (fallback AUTH_KEY)
+// ---------------------------------------------------------------------------
+app.use("*", async (c, next) => {
+  const path = c.req.path;
+  const isPublicPage = c.req.method === "GET" && (path === "/" || path === "/admin");
+  if (isPublicPage) {
+    return next();
+  }
+
+  if (isAdminApiPath(path)) {
+    const adminKey = getAdminKey(c.env);
+    if (!adminKey) {
+      console.error("[auth] admin secret is not configured on this Worker");
+      return c.json({ error: "Service unavailable" }, 503);
+    }
+    const token = extractAdminToken(c);
+    if (!token || token !== adminKey) {
+      return c.json(unauthorizedAdmin(), 401);
+    }
+    return next();
+  }
+
+  const apiToken = getApiToken(c.env);
+  const token = extractApiToken(c);
+  if (!apiToken || !token || token !== apiToken) {
+    return c.json(
+      {
+        detail: {
+          error: "Unauthorized: missing or invalid API key.",
+        },
+      },
+      401
+    );
+  }
+
+  return next();
+});
+
+/** Lightweight admin credential check (no KV / upstream calls). */
+app.get("/api/auth", (c) => {
+  return c.json({ ok: true });
+});
+app.post("/api/auth", (c) => {
+  return c.json({ ok: true });
+});
+
+// ---------------------------------------------------------------------------
+// Helper: call a Tavily tool with automatic key fallback.
+// ---------------------------------------------------------------------------
+async function withKeyFallback(
+  kv: KVNamespace,
+  toolName: string,
+  fn: (apiKey: string) => Promise<unknown>
+): Promise<{ content: Array<{ type: "text"; text: string }>; isError?: boolean }> {
+  const triedKeys = new Set<string>();
+
+  while (true) {
+    const apiKey = await pickBestKey(kv);
+    if (!apiKey || triedKeys.has(apiKey)) {
+      return {
+        content: [
+          {
+            type: "text",
+            text: "Error: No available API keys in the pool. Please add keys first.",
+          },
+        ],
+        isError: true,
+      };
+    }
+    triedKeys.add(apiKey);
+    console.log(`[MCP] ${toolName} using key: ${maskKey(apiKey)}`);
+
+    try {
+      const result = await fn(apiKey);
+      return {
+        content: [{ type: "text", text: JSON.stringify(result, null, 2) }],
+      };
+    } catch (err: unknown) {
+      const message = err instanceof Error ? err.message : String(err);
+
+      if (/Tavily API error 432/.test(message)) {
+        console.error(`[MCP] ${toolName} key ${maskKey(apiKey)} quota exhausted (432), marking exhausted`);
+        await markExhausted(kv, apiKey);
+        continue;
+      }
+
+      if (/Tavily API error 429/.test(message)) {
+        const cooldown = parseRetryAfter(message);
+        console.error(`[MCP] ${toolName} key ${maskKey(apiKey)} rate limited (429), cooling for ${cooldown}s`);
+        await setCooldown(kv, apiKey, nowSecs() + cooldown);
+        continue;
+      }
+
+      if (/Tavily API error (401|403)/.test(message)) {
+        console.error(`[MCP] ${toolName} key ${maskKey(apiKey)} auth error, marking exhausted`);
+        await markExhausted(kv, apiKey);
+        continue;
+      }
+
+      return {
+        content: [{ type: "text", text: `Error calling Tavily ${toolName}: ${message}` }],
+        isError: true,
+      };
+    }
+  }
+}
+
+type RestProxyResult =
+  | { ok: true; status: number; data: unknown; apiKey: string }
+  | { ok: false; status: number; data: unknown };
+
+async function restWithKeyFallback(
+  kv: KVNamespace,
+  endpoint: string,
+  method: "GET" | "POST",
+  body?: Record<string, unknown>,
+  preferredKey?: string | null
+): Promise<RestProxyResult> {
+  const triedKeys = new Set<string>();
+
+  while (true) {
+    let apiKey = preferredKey && !triedKeys.has(preferredKey) ? preferredKey : null;
+    if (!apiKey) {
+      apiKey = await pickBestKey(kv);
+    }
+    if (!apiKey || triedKeys.has(apiKey)) {
+      return {
+        ok: false,
+        status: 503,
+        data: {
+          detail: {
+            error: "No available API keys in the pool. Please add keys first.",
+          },
+        },
+      };
+    }
+    triedKeys.add(apiKey);
+    preferredKey = null;
+    console.log(`[REST] ${method} ${endpoint} using key: ${maskKey(apiKey)}`);
+
+    const result = await tavilyClient.tavilyRequestRaw(endpoint, method, apiKey, body);
+
+    if (result.status === 432) {
+      console.error(`[REST] key ${maskKey(apiKey)} quota exhausted (432)`);
+      await markExhausted(kv, apiKey);
+      continue;
+    }
+    if (result.status === 429) {
+      const cooldown = parseRetryAfterHeader(result.retryAfter);
+      console.error(`[REST] key ${maskKey(apiKey)} rate limited (429), cooling ${cooldown}s`);
+      await setCooldown(kv, apiKey, nowSecs() + cooldown);
+      continue;
+    }
+    if (result.status === 401 || result.status === 403) {
+      console.error(`[REST] key ${maskKey(apiKey)} auth error (${result.status})`);
+      await markExhausted(kv, apiKey);
+      continue;
+    }
+
+    return { ok: true, status: result.status, data: result.data, apiKey };
+  }
+}
+
+async function rememberResearchOwner(kv: KVNamespace, requestId: string, apiKey: string) {
+  await kv.put(`${RESEARCH_OWNER_PREFIX}${requestId}`, apiKey, {
+    expirationTtl: RESEARCH_OWNER_TTL_SECS,
+  });
+}
+
+async function lookupResearchOwner(kv: KVNamespace, requestId: string): Promise<string | null> {
+  return kv.get(`${RESEARCH_OWNER_PREFIX}${requestId}`);
+}
+
+// ---------------------------------------------------------------------------
+// MCP server — tool names match official remote MCP (underscore)
+// ---------------------------------------------------------------------------
+function createMcpServer(kv: KVNamespace) {
+  const server = new McpServer({
+    name: "tavily-mcp",
+    version: "1.0.0",
+  });
+
+  server.tool(
+    "tavily_search",
+    "Search the web for current information on any topic. Use for news, facts, or data beyond your knowledge cutoff. Returns snippets and source URLs.",
+    {
+      query: z.string().describe("Search query"),
+      search_depth: z
+        .enum(["advanced", "basic", "fast", "ultra-fast"])
+        .optional()
+        .default("basic")
+        .describe(
+          "The depth of the search. 'basic' for generic results, 'advanced' for more thorough search, 'fast' for optimized low latency with high relevance, 'ultra-fast' for prioritizing latency above all else"
+        ),
+      topic: z
+        .enum(["general", "news", "finance"])
+        .optional()
+        .default("general")
+        .describe("The category of the search. This will determine which of our agents will be used for the search"),
+      max_results: z
+        .number()
+        .int()
+        .min(0)
+        .max(20)
+        .optional()
+        .default(5)
+        .describe("The maximum number of search results to return"),
+      time_range: z
+        .enum(["day", "week", "month", "year", "d", "w", "m", "y"])
+        .optional()
+        .describe("The time range back from the current date to include in the search results"),
+      start_date: z
+        .string()
+        .optional()
+        .describe("Will return all results after the specified start date. Required to be written in the format YYYY-MM-DD."),
+      end_date: z
+        .string()
+        .optional()
+        .describe("Will return all results before the specified end date. Required to be written in the format YYYY-MM-DD"),
+      include_answer: z
+        .union([z.boolean(), z.enum(["basic", "advanced"])])
+        .optional()
+        .describe("Include an LLM-generated answer. 'basic'/true for quick answer, 'advanced' for detailed."),
+      include_raw_content: z
+        .union([z.boolean(), z.enum(["markdown", "text"])])
+        .optional()
+        .default(false)
+        .describe("Include the cleaned and parsed HTML content of each search result"),
+      include_images: z
+        .boolean()
+        .optional()
+        .default(false)
+        .describe("Include a list of query-related images in the response"),
+      include_image_descriptions: z
+        .boolean()
+        .optional()
+        .default(false)
+        .describe("Include a list of query-related images and their descriptions in the response"),
+      include_domains: z
+        .array(z.string())
+        .optional()
+        .describe(
+          "A list of domains to specifically include in the search results, if the user asks to search on specific sites set this to the domain of the site"
+        ),
+      exclude_domains: z
+        .array(z.string())
+        .optional()
+        .describe("List of domains to specifically exclude, if the user asks to exclude a domain set this to the domain of the site"),
+      chunks_per_source: z
+        .number()
+        .int()
+        .min(1)
+        .max(3)
+        .optional()
+        .describe("Max relevant chunks per source (1-3). Only for 'advanced' search_depth."),
+      country: z
+        .string()
+        .optional()
+        .describe(
+          "Boost search results from a specific country. Must be a full country name (e.g., 'United States', 'Japan', 'Germany'). Available only if topic is general."
+        ),
+      include_favicon: z
+        .boolean()
+        .optional()
+        .default(false)
+        .describe("Whether to include the favicon URL for each result"),
+      exact_match: z
+        .boolean()
+        .optional()
+        .describe("Only return results containing the exact phrase(s) in quotes in your query"),
+    },
+    async (params) =>
+      withKeyFallback(kv, "tavily_search", (apiKey) => tavilyClient.search(apiKey, params))
+  );
+
+  server.tool(
+    "tavily_extract",
+    "Extract content from URLs. Returns raw page content in markdown or text format.",
+    {
+      urls: z
+        .union([z.string(), z.array(z.string())])
+        .describe("A single URL or list of URLs to extract content from"),
+      query: z.string().optional().describe("Query to rerank content chunks by relevance"),
+      extract_depth: z
+        .enum(["basic", "advanced"])
+        .optional()
+        .default("basic")
+        .describe("Use 'advanced' for LinkedIn, protected sites, or tables/embedded content"),
+      include_images: z.boolean().optional().default(false).describe("Include images from pages"),
+      format: z
+        .enum(["markdown", "text"])
+        .optional()
+        .default("markdown")
+        .describe("Output format"),
+      include_favicon: z.boolean().optional().default(false).describe("Include favicon URLs"),
+      chunks_per_source: z
+        .number()
+        .int()
+        .min(1)
+        .max(5)
+        .optional()
+        .describe("Max relevant chunks per source (1-5). Only when 'query' is provided."),
+    },
+    async (params) =>
+      withKeyFallback(kv, "tavily_extract", (apiKey) => tavilyClient.extract(apiKey, params))
+  );
+
+  server.tool(
+    "tavily_crawl",
+    "Crawl a website starting from a URL. Extracts content from pages with configurable depth and breadth.",
+    {
+      url: z.string().describe("The root URL to begin the crawl"),
+      instructions: z
+        .string()
+        .optional()
+        .describe("Natural language instructions for the crawler. Instructions specify which types of pages the crawler should return."),
+      max_depth: z
+        .number()
+        .int()
+        .min(1)
+        .optional()
+        .default(1)
+        .describe("Max depth of the crawl. Defines how far from the base URL the crawler can explore."),
+      max_breadth: z
+        .number()
+        .int()
+        .min(1)
+        .optional()
+        .default(20)
+        .describe("Max number of links to follow per level of the tree (i.e., per page)"),
+      limit: z
+        .number()
+        .int()
+        .min(1)
+        .optional()
+        .default(50)
+        .describe("Total number of links the crawler will process before stopping"),
+      select_paths: z
+        .array(z.string())
+        .optional()
+        .describe("Regex patterns to select only URLs with specific path patterns (e.g., /docs/.*, /api/v1.*)"),
+      select_domains: z
+        .array(z.string())
+        .optional()
+        .describe("Regex patterns to restrict crawling to specific domains or subdomains (e.g., ^docs\\.example\\.com$)"),
+      exclude_paths: z
+        .array(z.string())
+        .optional()
+        .describe("Regex patterns to exclude URLs with specific path patterns."),
+      exclude_domains: z
+        .array(z.string())
+        .optional()
+        .describe("Regex patterns to exclude specific domains or subdomains."),
+      allow_external: z
+        .boolean()
+        .optional()
+        .default(true)
+        .describe("Whether to return external links in the final response"),
+      include_images: z.boolean().optional().default(false).describe("Whether to include images in crawl results."),
+      extract_depth: z
+        .enum(["basic", "advanced"])
+        .optional()
+        .default("basic")
+        .describe(
+          "Advanced extraction retrieves more data, including tables and embedded content, with higher success but may increase latency"
+        ),
+      format: z
+        .enum(["markdown", "text"])
+        .optional()
+        .default("markdown")
+        .describe("The format of the extracted web page content. markdown returns content in markdown format. text returns plain text and may increase latency."),
+      include_favicon: z
+        .boolean()
+        .optional()
+        .default(false)
+        .describe("Whether to include the favicon URL for each result"),
+      chunks_per_source: z
+        .number()
+        .int()
+        .min(1)
+        .max(5)
+        .optional()
+        .describe("Max relevant chunks per source (1-5). Only when 'instructions' provided."),
+    },
+    async (params) =>
+      withKeyFallback(kv, "tavily_crawl", (apiKey) => tavilyClient.crawl(apiKey, params))
+  );
+
+  server.tool(
+    "tavily_map",
+    "Map a website's structure. Returns a list of URLs found starting from the base URL.",
+    {
+      url: z.string().describe("The root URL to begin the mapping"),
+      instructions: z.string().optional().describe("Natural language instructions for the crawler"),
+      max_depth: z
+        .number()
+        .int()
+        .min(1)
+        .optional()
+        .default(1)
+        .describe("Max depth of the mapping. Defines how far from the base URL the crawler can explore"),
+      max_breadth: z
+        .number()
+        .int()
+        .min(1)
+        .optional()
+        .default(20)
+        .describe("Max number of links to follow per level of the tree (i.e., per page)"),
+      limit: z
+        .number()
+        .int()
+        .min(1)
+        .optional()
+        .default(50)
+        .describe("Total number of links the crawler will process before stopping"),
+      select_paths: z
+        .array(z.string())
+        .optional()
+        .describe("Regex patterns to select only URLs with specific path patterns (e.g., /docs/.*, /api/v1.*)"),
+      select_domains: z
+        .array(z.string())
+        .optional()
+        .describe("Regex patterns to restrict crawling to specific domains or subdomains (e.g., ^docs\\.example\\.com$)"),
+      exclude_paths: z
+        .array(z.string())
+        .optional()
+        .describe("Regex patterns to exclude URLs with specific path patterns."),
+      exclude_domains: z
+        .array(z.string())
+        .optional()
+        .describe("Regex patterns to exclude specific domains or subdomains."),
+      allow_external: z
+        .boolean()
+        .optional()
+        .default(true)
+        .describe("Whether to return external links in the final response"),
+    },
+    async (params) =>
+      withKeyFallback(kv, "tavily_map", (apiKey) => tavilyClient.map(apiKey, params))
+  );
+
+  server.tool(
+    "tavily_research",
+    "Perform comprehensive research on a given topic or question. Use this tool when you need to gather information from multiple sources to answer a question or complete a task. Returns a detailed response based on the research findings. Rate limit: 20 requests per minute.",
+    {
+      input: z.string().describe("A comprehensive description of the research task"),
+      model: z
+        .enum(["mini", "pro", "auto"])
+        .optional()
+        .default("auto")
+        .describe(
+          "Defines the degree of depth of the research. 'mini' is good for narrow tasks with few subtopics. 'pro' is good for broad tasks with many subtopics. 'auto' automatically selects the best model."
+        ),
+    },
+    async (params) =>
+      withKeyFallback(kv, "tavily_research", async (apiKey) => {
+        const result = await tavilyClient.researchAndWait(apiKey, params);
+        const maybeId = (result as { request_id?: string }).request_id;
+        if (maybeId) {
+          await rememberResearchOwner(kv, maybeId, apiKey);
+        }
+        return result;
+      })
+  );
+
+  return server;
+}
+
+// ---------------------------------------------------------------------------
+// MCP endpoint — POST /mcp  (also /mcp/ for drop-in URL swap)
+// ---------------------------------------------------------------------------
+async function handleMcp(c: Context<{ Bindings: Env }>) {
+  const { req, res } = toReqRes(c.req.raw);
+  const server = createMcpServer(c.env.KV);
+
+  try {
+    const transport = new StreamableHTTPServerTransport({
+      sessionIdGenerator: undefined,
+    });
+
+    await server.connect(transport);
+    await transport.handleRequest(req, res, await c.req.json());
+
+    res.on("close", () => {
+      transport.close();
+      server.close();
+    });
+
+    return toFetchResponse(res);
+  } catch (error) {
+    console.error("MCP error:", error);
+    return c.json({ error: "Internal MCP server error" }, 500);
+  }
+}
+
+app.post("/mcp", handleMcp);
+app.post("/mcp/", handleMcp);
+
+app.get("/mcp", async (c) => {
+  return c.json({ error: "Method not allowed. MCP requires POST." }, 405);
+});
+app.get("/mcp/", async (c) => {
+  return c.json({ error: "Method not allowed. MCP requires POST." }, 405);
+});
+
+app.delete("/mcp", async (c) => {
+  return c.json({ error: "Method not allowed." }, 405);
+});
+app.delete("/mcp/", async (c) => {
+  return c.json({ error: "Method not allowed." }, 405);
+});
+
+// ---------------------------------------------------------------------------
+// REST API proxy — drop-in for https://api.tavily.com/{search,extract,...}
+// Auth: Bearer AUTH_KEY (or ?tavilyApiKey= / x-api-key). Upstream uses key pool.
+// ---------------------------------------------------------------------------
+async function handleRestPost(c: Context<{ Bindings: Env }>, endpoint: string) {
+  let body: Record<string, unknown> = {};
+  try {
+    body = (await c.req.json()) as Record<string, unknown>;
+  } catch {
+    body = {};
+  }
+
+  const result = await restWithKeyFallback(c.env.KV, endpoint, "POST", body);
+  if (!result.ok) {
+    return c.json(result.data, result.status as 503);
+  }
+
+  if (endpoint === "/research") {
+    const requestId = (result.data as { request_id?: string } | null)?.request_id;
+    if (requestId) {
+      await rememberResearchOwner(c.env.KV, requestId, result.apiKey);
+    }
+  }
+
+  return c.json(result.data, result.status as 200);
+}
+
+app.post("/search", (c) => handleRestPost(c, "/search"));
+app.post("/extract", (c) => handleRestPost(c, "/extract"));
+app.post("/crawl", (c) => handleRestPost(c, "/crawl"));
+app.post("/map", (c) => handleRestPost(c, "/map"));
+app.post("/research", (c) => handleRestPost(c, "/research"));
+
+app.get("/research/:requestId", async (c) => {
+  const requestId = c.req.param("requestId");
+  const owner = await lookupResearchOwner(c.env.KV, requestId);
+  const result = await restWithKeyFallback(
+    c.env.KV,
+    `/research/${encodeURIComponent(requestId)}`,
+    "GET",
+    undefined,
+    owner
+  );
+  if (!result.ok) {
+    return c.json(result.data, result.status as 503);
+  }
+  return c.json(result.data, result.status as 200);
+});
+
+app.get("/usage", async (c) => {
+  // Aggregated pool view shaped like Tavily /usage (not a single upstream key).
+  const keys = await listKeys(c.env.KV);
+  const limit = keys.reduce((sum, k) => sum + (k.creditLimit || 0), 0);
+  const usage = keys.reduce((sum, k) => sum + (k.creditUsage || Math.max(0, (k.creditLimit || 0) - (k.creditRemaining || 0))), 0);
+  return c.json({
+    key: {
+      usage,
+      limit,
+      search_usage: keys.reduce((s, k) => s + (k.searchUsage || 0), 0),
+      extract_usage: keys.reduce((s, k) => s + (k.extractUsage || 0), 0),
+      crawl_usage: keys.reduce((s, k) => s + (k.crawlUsage || 0), 0),
+      map_usage: keys.reduce((s, k) => s + (k.mapUsage || 0), 0),
+      research_usage: keys.reduce((s, k) => s + (k.researchUsage || 0), 0),
+    },
+    account: {
+      plan_limit: limit,
+      plan_usage: usage,
+    },
+  });
+});
+
+// ---------------------------------------------------------------------------
+// HTTP API: Key Management
+// ---------------------------------------------------------------------------
+app.post("/api/keys", async (c) => {
+  try {
+    const body = await c.req.json<{ apiKey: string; note?: string }>();
+    if (!body.apiKey) {
+      return c.json({ error: "Missing 'apiKey' in request body" }, 400);
+    }
+    const info = await addKey(c.env.KV, body.apiKey, body.note);
+    return c.json({ success: true, key: info });
+  } catch (err: unknown) {
+    const message = err instanceof Error ? err.message : String(err);
+    return c.json({ error: message }, 500);
+  }
+});
+
+app.delete("/api/keys", async (c) => {
+  try {
+    const body = await c.req.json<{ apiKey: string }>();
+    if (!body.apiKey) {
+      return c.json({ error: "Missing 'apiKey' in request body" }, 400);
+    }
+    await deleteKey(c.env.KV, body.apiKey);
+    return c.json({ success: true, deleted: body.apiKey });
+  } catch (err: unknown) {
+    const message = err instanceof Error ? err.message : String(err);
+    return c.json({ error: message }, 500);
+  }
+});
+
+app.post("/api/keys/sync", async (c) => {
+  try {
+    let body: { apiKey?: string; force?: boolean } = {};
+    try {
+      body = (await c.req.json()) as { apiKey?: string; force?: boolean };
+    } catch {
+      body = {};
+    }
+    const force = body.force === true;
+
+    if (body.apiKey) {
+      const key = await syncKeyUsage(c.env.KV, body.apiKey, { force });
+      return c.json({
+        success: true,
+        synced: key.skipped ? 0 : 1,
+        skipped: key.skipped ? 1 : 0,
+        key,
+        keys: await listKeys(c.env.KV),
+        settings: await getPoolConfig(c.env.KV),
+      });
+    }
+
+    const result = await syncAllUsage(c.env.KV, { force });
+    const keys = await listKeys(c.env.KV);
+    return c.json({
+      success: true,
+      synced: result.synced,
+      skipped: result.skipped,
+      keys,
+      settings: await getPoolConfig(c.env.KV),
+    });
+  } catch (err: unknown) {
+    const message = err instanceof Error ? err.message : String(err);
+    return c.json({ error: message }, 500);
+  }
+});
+
+app.get("/api/keys", async (c) => {
+  try {
+    // refresh=1 only schedules a soft sync (respects interval). Use POST /api/keys/sync?force for hard refresh.
+    const refresh = c.req.query("refresh") === "1" || c.req.query("refresh") === "true";
+    if (refresh || (await hasStaleUsage(c.env.KV))) {
+      c.executionCtx.waitUntil(syncAllUsage(c.env.KV, { force: false }));
+    }
+    const [keys, settings] = await Promise.all([listKeys(c.env.KV), getPoolConfig(c.env.KV)]);
+    return c.json({ keys, settings, usageSyncIntervalPresets: USAGE_SYNC_INTERVAL_PRESETS });
+  } catch (err: unknown) {
+    const message = err instanceof Error ? err.message : String(err);
+    return c.json({ error: message }, 500);
+  }
+});
+
+app.get("/api/settings", async (c) => {
+  try {
+    const settings = await getPoolConfig(c.env.KV);
+    return c.json({
+      settings,
+      strategies: LOAD_BALANCE_STRATEGIES,
+      usageSyncIntervalPresets: USAGE_SYNC_INTERVAL_PRESETS,
+    });
+  } catch (err: unknown) {
+    const message = err instanceof Error ? err.message : String(err);
+    return c.json({ error: message }, 500);
+  }
+});
+
+app.put("/api/settings", async (c) => {
+  try {
+    const body = (await c.req.json()) as {
+      strategy?: string;
+      usageSyncIntervalSecs?: number;
+      resetCounters?: boolean;
+    };
+    if (body.strategy && !LOAD_BALANCE_STRATEGIES.includes(body.strategy as LoadBalanceStrategy)) {
+      return c.json({ error: "Invalid strategy" }, 400);
+    }
+    await setPoolConfig(c.env.KV, {
+      strategy: body.strategy as LoadBalanceStrategy | undefined,
+      usageSyncIntervalSecs: body.usageSyncIntervalSecs,
+    });
+    if (body.resetCounters) {
+      await resetRequestCounts(c.env.KV);
+    }
+    return c.json({
+      success: true,
+      settings: await getPoolConfig(c.env.KV),
+      keys: await listKeys(c.env.KV),
+      usageSyncIntervalPresets: USAGE_SYNC_INTERVAL_PRESETS,
+    });
+  } catch (err: unknown) {
+    const message = err instanceof Error ? err.message : String(err);
+    return c.json({ error: message }, 500);
+  }
+});
+
+app.get("/admin", (c) => {
+  return c.html(ADMIN_HTML);
+});
+
+/** Intentionally minimal — do not advertise routes or auth details. */
+app.get("/", (c) => {
+  return c.text("ok", 200);
+});
+
+async function scheduled(_controller: ScheduledController, env: Env): Promise<void> {
+  try {
+    // Soft sync: skips keys still within usageSyncIntervalSecs.
+    const result = await syncAllUsage(env.KV, { force: false });
+    console.log(
+      `[scheduled] usage sync done: synced=${result.synced} skipped=${result.skipped}`
+    );
+  } catch (err) {
+    console.error("[scheduled] usage sync failed:", err);
+  }
+}
+
+export default {
+  fetch: app.fetch,
+  scheduled,
+};

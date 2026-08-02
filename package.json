@@ -1,0 +1,39 @@
+{
+  "name": "tavily-proxy",
+  "version": "1.2.0",
+  "description": "Drop-in Tavily MCP + REST proxy on Cloudflare Workers with separate API/admin secrets and key pool",
+  "main": "src/index.ts",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/zouyq/tavily-proxy.git"
+  },
+  "homepage": "https://github.com/zouyq/tavily-proxy",
+  "bugs": {
+    "url": "https://github.com/zouyq/tavily-proxy/issues"
+  },
+  "scripts": {
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy",
+    "build": "tsc --noEmit"
+  },
+  "keywords": [
+    "tavily",
+    "mcp",
+    "cloudflare-workers",
+    "proxy"
+  ],
+  "author": "zouyq",
+  "license": "MIT",
+  "type": "module",
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.27.1",
+    "fetch-to-node": "^2.1.0",
+    "hono": "^4.12.3",
+    "zod": "^4.3.6"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "^4.20260305.0",
+    "typescript": "^5.9.3",
+    "wrangler": "^4.69.0"
+  }
+}
