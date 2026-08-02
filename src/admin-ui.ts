@@ -22,7 +22,7 @@ const CSS = `
     --shadow: 0 1px 2px rgba(15,23,42,.04), 0 12px 32px rgba(15,23,42,.06);
     --radius: 16px;
     --font: "IBM Plex Sans", "Segoe UI", sans-serif;
-    --mono: "IBM Plex Mono", ui-monospace, monospace;
+    --mono: "IBM Plex M ono", ui-monospace, monospace;
   }
   * { box-sizing: border-box; }
   body {
@@ -192,6 +192,20 @@ const CSS = `
   .collapse-toggle.open .chevron { transform: rotate(180deg); }
   .collapse-body { display: none; }
   .collapse-body.open { display: block; }
+  .tabs {
+    display: flex; gap: 4px; margin-bottom: 14px; padding: 4px;
+    border: 1px solid var(--line); border-radius: 14px; background: var(--surface);
+    box-shadow: var(--shadow);
+  }
+  .tab {
+    flex: 1; border: 0; border-radius: 10px; background: transparent;
+    color: var(--muted); padding: 10px 12px; font: inherit; font-weight: 700; cursor: pointer;
+  }
+  .tab:hover { background: #f8fafc; color: var(--text); }
+  .tab.active { background: var(--accent); color: #fff; }
+  .tab.active:hover { background: var(--accent-2); color: #fff; }
+  .tab-panel { display: none; }
+  .tab-panel.active { display: block; }
   @media (max-width: 900px) {
     .stats { grid-template-columns: repeat(2, minmax(0,1fr)); }
     .strategies { grid-template-columns: 1fr; }
@@ -248,14 +262,53 @@ const HTML = `<!doctype html>
 
     <div class="stats" id="stats"></div>
 
-    <div class="card">
-      <div class="section-head collapse-toggle" id="analyticsToggle" onclick="toggleAnalytics()">
-        <div>
-          <h2><span data-i18n="analytics">Analytics</span> <span class="chevron">▼</span></h2>
-          <div class="meta" style="margin-top:4px" data-i18n="analytics_desc">Click to expand charts and call map. Collapsed by default.</div>
+    <div class="tabs" role="tablist" aria-label="Console sections">
+      <button type="button" class="tab active" data-tab="pool" onclick="setTab('pool')" data-i18n="tab_pool">Pool</button>
+      <button type="button" class="tab" data-tab="analytics" onclick="setTab('analytics')" data-i18n="tab_analytics">Analytics</button>
+      <button type="button" class="tab" data-tab="settings" onclick="setTab('settings')" data-i18n="tab_settings">Settings</button>
+    </div>
+
+    <div class="tab-panel active" id="tab-pool">
+      <div class="card">
+        <div class="section-head">
+          <div>
+            <h2 data-i18n="add_keys">Add keys</h2>
+            <div class="meta" style="margin-top:4px" data-i18n="add_keys_desc">One per line, comma/semicolon, or JSON array ["tvly-...","tvly-..."].</div>
+          </div>
         </div>
+        <form class="add-form" onsubmit="addKey(); return false;">
+          <textarea id="keyInput" data-i18n-placeholder="key_placeholder" placeholder="tvly-...&#10;tvly-..." autocomplete="off" spellcheck="false"></textarea>
+          <div class="row">
+            <input id="noteInput" type="text" data-i18n-placeholder="note_placeholder" placeholder="Note (optional, applied to all)" autocomplete="off" spellcheck="false" />
+            <button type="submit" data-i18n="add">Add</button>
+          </div>
+        </form>
+        <div class="msg" id="addMsg"></div>
       </div>
-      <div class="collapse-body" id="analyticsBody">
+
+      <div class="card">
+        <div class="section-head">
+          <h2 data-i18n="pool">Pool</h2>
+          <div class="row">
+            <button class="ghost" id="refreshBtn" onclick="loadKeys(false)" data-i18n="refresh">Refresh</button>
+            <button class="soft" id="syncBtn" onclick="syncUsage(false)" data-i18n="sync_usage">Sync usage</button>
+            <button class="ghost" id="forceSyncBtn" onclick="syncUsage(true)" data-i18n="force_sync">Force sync</button>
+          </div>
+        </div>
+        <div class="keys" id="keys"></div>
+        <div class="empty" id="empty" style="display:none" data-i18n="no_keys">No keys yet.</div>
+        <div class="msg" id="listMsg"></div>
+      </div>
+    </div>
+
+    <div class="tab-panel" id="tab-analytics">
+      <div class="card">
+        <div class="section-head">
+          <div>
+            <h2 data-i18n="analytics">Analytics</h2>
+            <div class="meta" style="margin-top:4px" data-i18n="analytics_desc">Pool charts and call location map.</div>
+          </div>
+        </div>
         <div class="charts">
           <div class="chart-card">
             <h3 data-i18n="chart_ext_credits">External · credits</h3>
@@ -307,68 +360,39 @@ const HTML = `<!doctype html>
       </div>
     </div>
 
-    <div class="card">
-      <div class="section-head">
-        <div>
-          <h2 data-i18n="load_balancing">Load balancing</h2>
-          <div class="meta" style="margin-top:4px" data-i18n="load_balancing_desc">Choose how healthy keys are selected for each request.</div>
+    <div class="tab-panel" id="tab-settings">
+      <div class="card">
+        <div class="section-head">
+          <div>
+            <h2 data-i18n="load_balancing">Load balancing</h2>
+            <div class="meta" style="margin-top:4px" data-i18n="load_balancing_desc">Choose how healthy keys are selected for each request.</div>
+          </div>
+          <button class="soft" id="saveSettingsBtn" onclick="saveSettings()" data-i18n="save_settings">Save settings</button>
         </div>
-        <button class="soft" id="saveSettingsBtn" onclick="saveSettings()" data-i18n="save_settings">Save settings</button>
-      </div>
-      <div class="strategies" id="strategies"></div>
-      <div class="sync-block">
-        <h2 style="font-size:15px;margin:0 0 4px" data-i18n="sync_interval">Credit sync interval</h2>
-        <div class="meta" data-i18n="sync_interval_desc">Minimum age before a key is eligible for soft /usage sync. Pool sync is one-by-one with gaps. Success calls deduct local credits (response cost, else defaults below).</div>
-        <div class="chips" id="syncIntervalChips"></div>
-      </div>
-      <div class="sync-block">
-        <h2 style="font-size:15px;margin:0 0 4px" data-i18n="failure_costs">Failure &amp; costs</h2>
-        <div class="meta" data-i18n="failure_costs_desc">Network/auth failures are counted separately from quota exhaustion. Deprecated keys are probed hourly; exhausted keys are probed near monthly reset (UTC 1st).</div>
-        <div class="field-grid">
-          <div class="field"><label data-i18n="max_failures">Max network failures</label><input id="maxFailures" type="number" min="1" max="100" /></div>
-          <div class="field"><label data-i18n="quota_lead">Quota probe lead (sec)</label><input id="quotaLead" type="number" min="0" /></div>
-          <div class="field"><label data-i18n="cost_search">Cost search</label><input id="costSearch" type="number" min="0" /></div>
-          <div class="field"><label data-i18n="cost_extract">Cost extract</label><input id="costExtract" type="number" min="0" /></div>
-          <div class="field"><label data-i18n="cost_crawl">Cost crawl</label><input id="costCrawl" type="number" min="0" /></div>
-          <div class="field"><label data-i18n="cost_map">Cost map</label><input id="costMap" type="number" min="0" /></div>
-          <div class="field"><label data-i18n="cost_research">Cost research</label><input id="costResearch" type="number" min="0" /></div>
+        <div class="strategies" id="strategies"></div>
+        <div class="sync-block">
+          <h2 style="font-size:15px;margin:0 0 4px" data-i18n="sync_interval">Credit sync interval</h2>
+          <div class="meta" data-i18n="sync_interval_desc">Minimum age before a key is eligible for soft /usage sync. Pool sync is one-by-one with gaps. Success calls deduct local credits (response cost, else defaults below).</div>
+          <div class="chips" id="syncIntervalChips"></div>
         </div>
-      </div>
-      <div class="toolbar">
-        <button class="ghost" onclick="resetCounters()" data-i18n="reset_counters">Reset request counters</button>
-      </div>
-      <div class="msg" id="settingsMsg"></div>
-    </div>
-
-    <div class="card">
-      <div class="section-head">
-        <div>
-          <h2 data-i18n="add_keys">Add keys</h2>
-          <div class="meta" style="margin-top:4px" data-i18n="add_keys_desc">One per line, comma/semicolon, or JSON array ["tvly-...","tvly-..."].</div>
+        <div class="sync-block">
+          <h2 style="font-size:15px;margin:0 0 4px" data-i18n="failure_costs">Failure &amp; costs</h2>
+          <div class="meta" data-i18n="failure_costs_desc">Network/auth failures are counted separately from quota exhaustion. Deprecated keys are probed hourly; exhausted keys are probed near monthly reset (UTC 1st).</div>
+          <div class="field-grid">
+            <div class="field"><label data-i18n="max_failures">Max network failures</label><input id="maxFailures" type="number" min="1" max="100" /></div>
+            <div class="field"><label data-i18n="quota_lead">Quota probe lead (sec)</label><input id="quotaLead" type="number" min="0" /></div>
+            <div class="field"><label data-i18n="cost_search">Cost search</label><input id="costSearch" type="number" min="0" /></div>
+            <div class="field"><label data-i18n="cost_extract">Cost extract</label><input id="costExtract" type="number" min="0" /></div>
+            <div class="field"><label data-i18n="cost_crawl">Cost crawl</label><input id="costCrawl" type="number" min="0" /></div>
+            <div class="field"><label data-i18n="cost_map">Cost map</label><input id="costMap" type="number" min="0" /></div>
+            <div class="field"><label data-i18n="cost_research">Cost research</label><input id="costResearch" type="number" min="0" /></div>
+          </div>
         </div>
-      </div>
-      <form class="add-form" onsubmit="addKey(); return false;">
-        <textarea id="keyInput" data-i18n-placeholder="key_placeholder" placeholder="tvly-...&#10;tvly-..." autocomplete="off" spellcheck="false"></textarea>
-        <div class="row">
-          <input id="noteInput" type="text" data-i18n-placeholder="note_placeholder" placeholder="Note (optional, applied to all)" autocomplete="off" spellcheck="false" />
-          <button type="submit" data-i18n="add">Add</button>
+        <div class="toolbar">
+          <button class="ghost" onclick="resetCounters()" data-i18n="reset_counters">Reset request counters</button>
         </div>
-      </form>
-      <div class="msg" id="addMsg"></div>
-    </div>
-
-    <div class="card">
-      <div class="section-head">
-        <h2 data-i18n="pool">Pool</h2>
-        <div class="row">
-          <button class="ghost" id="refreshBtn" onclick="loadKeys(false)" data-i18n="refresh">Refresh</button>
-          <button class="soft" id="syncBtn" onclick="syncUsage(false)" data-i18n="sync_usage">Sync usage</button>
-          <button class="ghost" id="forceSyncBtn" onclick="syncUsage(true)" data-i18n="force_sync">Force sync</button>
-        </div>
+        <div class="msg" id="settingsMsg"></div>
       </div>
-      <div class="keys" id="keys"></div>
-      <div class="empty" id="empty" style="display:none" data-i18n="no_keys">No keys yet.</div>
-      <div class="msg" id="listMsg"></div>
     </div>
   </div>
 </div>
@@ -386,7 +410,10 @@ var I18N = {
     sign_out: "Sign out",
     password: "Password",
     analytics: "Analytics",
-    analytics_desc: "Click to expand charts and call map. Collapsed by default.",
+    analytics_desc: "Pool charts and call location map.",
+    tab_pool: "Pool",
+    tab_analytics: "Analytics",
+    tab_settings: "Settings",
     chart_ext_credits: "External · credits",
     chart_ext_credits_desc: "Pool used vs remaining (proxy-facing aggregate)",
     chart_ext_endpoints: "External · endpoints",
@@ -503,7 +530,10 @@ var I18N = {
     sign_out: "退出",
     password: "密码",
     analytics: "统计分析",
-    analytics_desc: "点击展开图表与调用地图。默认折叠以节省空间。",
+    analytics_desc: "池图表与调用位置地图。",
+    tab_pool: "Key 池",
+    tab_analytics: "统计分析",
+    tab_settings: "设置",
     chart_ext_credits: "对外 · 额度",
     chart_ext_credits_desc: "代理对外的已用 / 剩余额度汇总",
     chart_ext_endpoints: "对外 · 接口",
@@ -623,7 +653,7 @@ var syncIntervalPresets = [900, 1800, 3600, 10800, 21600, 43200, 86400];
 var chartInstances = {};
 var geoMapInstance = null;
 var geoMapLayer = null;
-var analyticsOpen = false;
+var currentTab = "pool";
 var CHART_COLORS = ["#0f766e", "#0ea5e9", "#f59e0b", "#ef4444", "#8b5cf6", "#64748b", "#14b8a6", "#e11d48"];
 
 function detectLang() {
@@ -667,7 +697,7 @@ function applyI18n() {
   } else {
     renderStats([]);
   }
-  if (analyticsOpen) loadStats();
+  if (currentTab === "analytics") loadStats();
 }
 
 function setLang(lang) {
@@ -677,13 +707,16 @@ function setLang(lang) {
   applyI18n();
 }
 
-function toggleAnalytics() {
-  analyticsOpen = !analyticsOpen;
-  var body = document.getElementById("analyticsBody");
-  var head = document.getElementById("analyticsToggle");
-  if (body) body.classList.toggle("open", analyticsOpen);
-  if (head) head.classList.toggle("open", analyticsOpen);
-  if (analyticsOpen) {
+function setTab(tab) {
+  if (tab !== "pool" && tab !== "analytics" && tab !== "settings") return;
+  currentTab = tab;
+  document.querySelectorAll(".tab").forEach(function (btn) {
+    btn.classList.toggle("active", btn.getAttribute("data-tab") === tab);
+  });
+  document.querySelectorAll(".tab-panel").forEach(function (panel) {
+    panel.classList.toggle("active", panel.id === "tab-" + tab);
+  });
+  if (tab === "analytics") {
     loadStats().then(function () {
       setTimeout(function () {
         Object.keys(chartInstances).forEach(function (id) {
@@ -1174,7 +1207,7 @@ function renderGeoMap(countryCounts, coloCounts) {
 }
 
 function loadStats() {
-  if (!analyticsOpen) return Promise.resolve();
+  if (currentTab !== "analytics") return Promise.resolve();
   return api("/api/stats")
     .then(handle)
     .then(function (data) {
@@ -1206,7 +1239,7 @@ function selectStrategy(id) {
 function renderKeys(keys) {
   latestKeys = keys || [];
   renderStats(latestKeys);
-  if (analyticsOpen) loadStats();
+  if (currentTab === "analytics") loadStats();
   var root = document.getElementById("keys");
   var empty = document.getElementById("empty");
   if (!root || !empty) return;
