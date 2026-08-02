@@ -3,31 +3,27 @@ main = "src/index.ts"
 compatibility_date = "2025-01-01"
 compatibility_flags = ["nodejs_compat"]
 
-# KV binding name must be `KV` (see Env in src/index.ts).
-# Replace id with your real namespace id for production deploy.
-# Local `wrangler dev` uses a simulated KV even with a placeholder id.
-[[kv_namespaces]]
-binding = "KV"
-id = "00000000000000000000000000000000"
+# D1 key pool / settings / research owners
+[[d1_databases]]
+binding = "DB"
+database_name = "tavily-proxy-db"
+database_id = "a7e5118a-cc43-474f-8589-d19f4e8bc996"
+migrations_dir = "migrations"
 
 # Secrets (do not commit real values):
-#   npx wrangler secret put API_TOKEN   # client MCP/REST token (drop-in for tavilyApiKey)
-#   npx wrangler secret put ADMIN_KEY   # admin panel only — use a DIFFERENT value
-#   npx wrangler deploy                 # redeploy after putting secrets
-#
-# Legacy: AUTH_KEY still works as API_TOKEN if API_TOKEN is unset, and as admin
-# fallback if ADMIN_KEY is unset. Prefer setting both API_TOKEN and ADMIN_KEY.
+#   npx wrangler secret put API_TOKEN   # client MCP/REST token
+#   npx wrangler secret put ADMIN_KEY   # admin panel only — different value
 #
 # Local dev (.dev.vars):
 #   API_TOKEN=...
 #   ADMIN_KEY=...
 
-# Scheduled /usage sync (daily at 00:00 UTC). Soft sync skips keys still within
-# the admin-configured interval (default 1 day). Cron requires a paid Workers
-# plan; on Free, use admin Sync / lazy refresh when opening the console.
+# One hourly Cron. scheduled() runs each logical job and skips when not due:
+#   every hour → probe deprecated; probe exhausted (only keys near quota_reset_at)
+#   UTC 00:00  → also soft /usage sync for active keys
 # Docs: https://developers.cloudflare.com/workers/configuration/cron-triggers/
 [triggers]
-crons = ["0 0 * * *"]
+crons = ["0 * * * *"]
 
 [observability]
 [observability.logs]

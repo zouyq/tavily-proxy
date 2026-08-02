@@ -19,14 +19,23 @@ import {
   setPoolConfig,
   resetRequestCounts,
   hasStaleUsage,
+  recordSuccess,
+  recordNetworkFailure,
+  reactivateKey,
+  probeDeprecatedKeys,
+  probeExhaustedKeys,
+  rememberResearchOwner,
+  lookupResearchOwner,
   LOAD_BALANCE_STRATEGIES,
   USAGE_SYNC_INTERVAL_PRESETS,
   type LoadBalanceStrategy,
+  type CostEndpoint,
+  type PoolConfig,
 } from "./key-pool.js";
 import { ADMIN_HTML } from "./admin-ui.js";
 
 type Env = {
-  KV: KVNamespace;
+  DB: D1Database;
   /** Client-facing API token for MCP/REST (drop-in for tavilyApiKey / Bearer). */
   API_TOKEN?: string;
   /** Admin-only secret for /admin API routes. Never reuse API_TOKEN here. */
@@ -39,9 +48,14 @@ type Env = {
 const DEFAULT_COOLDOWN_SECS = 60;
 /** Cap a single 429 cooldown so a long Retry-After cannot sideline a key forever. */
 const MAX_COOLDOWN_SECS = 3600;
-/** Bind research request_id → pool key so GET /research/:id uses the same upstream key. */
-const RESEARCH_OWNER_PREFIX = "research-owner:";
-const RESEARCH_OWNER_TTL_SECS = 60 * 60;
+
+function toolToEndpoint(toolName: string): CostEndpoint {
+  if (toolName.includes("extract")) return "extract";
+  if (toolName.includes("crawl")) return "crawl";
+  if (toolName.includes("map")) return "map";
+  if (toolName.includes("research")) return "research";
+  return "search";
+}
 
 function nowSecs(): number {
   return Math.floor(Date.now() / 1000);
@@ -181,7 +195,7 @@ app.use("*", async (c, next) => {
   return next();
 });
 
-/** Lightweight admin credential check (no KV / upstream calls). */
+/** Lightweight admin credential check (no DB / upstream calls). */
 app.get("/api/auth", (c) => {
   return c.json({ ok: true });
 });
@@ -193,14 +207,15 @@ app.post("/api/auth", (c) => {
 // Helper: call a Tavily tool with automatic key fallback.
 // ---------------------------------------------------------------------------
 async function withKeyFallback(
-  kv: KVNamespace,
+  db: D1Database,
   toolName: string,
   fn: (apiKey: string) => Promise<unknown>
 ): Promise<{ content: Array<{ type: "text"; text: string }>; isError?: boolean }> {
   const triedKeys = new Set<string>();
+  const endpoint = toolToEndpoint(toolName);
 
   while (true) {
-    const apiKey = await pickBestKey(kv);
+    const apiKey = await pickBestKey(db);
     if (!apiKey || triedKeys.has(apiKey)) {
       return {
         content: [
@@ -217,6 +232,7 @@ async function withKeyFallback(
 
     try {
       const result = await fn(apiKey);
+      await recordSuccess(db, apiKey, endpoint, tavilyClient.extractCreditsUsed(result));
       return {
         content: [{ type: "text", text: JSON.stringify(result, null, 2) }],
       };
@@ -224,24 +240,32 @@ async function withKeyFallback(
       const message = err instanceof Error ? err.message : String(err);
 
       if (/Tavily API error 432/.test(message)) {
-        console.error(`[MCP] ${toolName} key ${maskKey(apiKey)} quota exhausted (432), marking exhausted`);
-        await markExhausted(kv, apiKey);
+        console.error(`[MCP] ${toolName} key ${maskKey(apiKey)} quota exhausted (432)`);
+        await markExhausted(db, apiKey, message);
         continue;
       }
 
       if (/Tavily API error 429/.test(message)) {
         const cooldown = parseRetryAfter(message);
         console.error(`[MCP] ${toolName} key ${maskKey(apiKey)} rate limited (429), cooling for ${cooldown}s`);
-        await setCooldown(kv, apiKey, nowSecs() + cooldown);
+        await setCooldown(db, apiKey, nowSecs() + cooldown);
         continue;
       }
 
       if (/Tavily API error (401|403)/.test(message)) {
-        console.error(`[MCP] ${toolName} key ${maskKey(apiKey)} auth error, marking exhausted`);
-        await markExhausted(kv, apiKey);
+        console.error(`[MCP] ${toolName} key ${maskKey(apiKey)} auth error`);
+        await recordNetworkFailure(db, apiKey, message, "auth");
         continue;
       }
 
+      if (/Tavily API error 5\d\d/.test(message) || /fetch failed|network|timeout|Timed out/i.test(message)) {
+        console.error(`[MCP] ${toolName} key ${maskKey(apiKey)} network/server error`);
+        await recordNetworkFailure(db, apiKey, message, "network");
+        continue;
+      }
+
+      // Unexpected errors: count as network failure, then surface to client.
+      await recordNetworkFailure(db, apiKey, message, "network");
       return {
         content: [{ type: "text", text: `Error calling Tavily ${toolName}: ${message}` }],
         isError: true,
@@ -255,18 +279,19 @@ type RestProxyResult =
   | { ok: false; status: number; data: unknown };
 
 async function restWithKeyFallback(
-  kv: KVNamespace,
+  db: D1Database,
   endpoint: string,
   method: "GET" | "POST",
   body?: Record<string, unknown>,
   preferredKey?: string | null
 ): Promise<RestProxyResult> {
   const triedKeys = new Set<string>();
+  const costEndpoint = tavilyClient.endpointFromPath(endpoint);
 
   while (true) {
     let apiKey = preferredKey && !triedKeys.has(preferredKey) ? preferredKey : null;
     if (!apiKey) {
-      apiKey = await pickBestKey(kv);
+      apiKey = await pickBestKey(db);
     }
     if (!apiKey || triedKeys.has(apiKey)) {
       return {
@@ -283,43 +308,50 @@ async function restWithKeyFallback(
     preferredKey = null;
     console.log(`[REST] ${method} ${endpoint} using key: ${maskKey(apiKey)}`);
 
-    const result = await tavilyClient.tavilyRequestRaw(endpoint, method, apiKey, body);
+    let result: tavilyClient.TavilyHttpResult;
+    try {
+      result = await tavilyClient.tavilyRequestRaw(endpoint, method, apiKey, body);
+    } catch (err: unknown) {
+      const message = err instanceof Error ? err.message : String(err);
+      console.error(`[REST] key ${maskKey(apiKey)} network error: ${message}`);
+      await recordNetworkFailure(db, apiKey, message, "network");
+      continue;
+    }
 
     if (result.status === 432) {
       console.error(`[REST] key ${maskKey(apiKey)} quota exhausted (432)`);
-      await markExhausted(kv, apiKey);
+      await markExhausted(db, apiKey, "upstream 432");
       continue;
     }
     if (result.status === 429) {
       const cooldown = parseRetryAfterHeader(result.retryAfter);
       console.error(`[REST] key ${maskKey(apiKey)} rate limited (429), cooling ${cooldown}s`);
-      await setCooldown(kv, apiKey, nowSecs() + cooldown);
+      await setCooldown(db, apiKey, nowSecs() + cooldown);
       continue;
     }
     if (result.status === 401 || result.status === 403) {
       console.error(`[REST] key ${maskKey(apiKey)} auth error (${result.status})`);
-      await markExhausted(kv, apiKey);
+      await recordNetworkFailure(db, apiKey, `upstream ${result.status}`, "auth");
       continue;
+    }
+    if (result.status >= 500) {
+      console.error(`[REST] key ${maskKey(apiKey)} server error (${result.status})`);
+      await recordNetworkFailure(db, apiKey, `upstream ${result.status}`, "network");
+      continue;
+    }
+
+    if (result.status >= 200 && result.status < 300) {
+      await recordSuccess(db, apiKey, costEndpoint, tavilyClient.extractCreditsUsed(result.data));
     }
 
     return { ok: true, status: result.status, data: result.data, apiKey };
   }
 }
 
-async function rememberResearchOwner(kv: KVNamespace, requestId: string, apiKey: string) {
-  await kv.put(`${RESEARCH_OWNER_PREFIX}${requestId}`, apiKey, {
-    expirationTtl: RESEARCH_OWNER_TTL_SECS,
-  });
-}
-
-async function lookupResearchOwner(kv: KVNamespace, requestId: string): Promise<string | null> {
-  return kv.get(`${RESEARCH_OWNER_PREFIX}${requestId}`);
-}
-
 // ---------------------------------------------------------------------------
 // MCP server — tool names match official remote MCP (underscore)
 // ---------------------------------------------------------------------------
-function createMcpServer(kv: KVNamespace) {
+function createMcpServer(db: D1Database) {
   const server = new McpServer({
     name: "tavily-mcp",
     version: "1.0.0",
@@ -415,7 +447,7 @@ function createMcpServer(kv: KVNamespace) {
         .describe("Only return results containing the exact phrase(s) in quotes in your query"),
     },
     async (params) =>
-      withKeyFallback(kv, "tavily_search", (apiKey) => tavilyClient.search(apiKey, params))
+      withKeyFallback(db, "tavily_search", (apiKey) => tavilyClient.search(apiKey, params))
   );
 
   server.tool(
@@ -447,7 +479,7 @@ function createMcpServer(kv: KVNamespace) {
         .describe("Max relevant chunks per source (1-5). Only when 'query' is provided."),
     },
     async (params) =>
-      withKeyFallback(kv, "tavily_extract", (apiKey) => tavilyClient.extract(apiKey, params))
+      withKeyFallback(db, "tavily_extract", (apiKey) => tavilyClient.extract(apiKey, params))
   );
 
   server.tool(
@@ -528,7 +560,7 @@ function createMcpServer(kv: KVNamespace) {
         .describe("Max relevant chunks per source (1-5). Only when 'instructions' provided."),
     },
     async (params) =>
-      withKeyFallback(kv, "tavily_crawl", (apiKey) => tavilyClient.crawl(apiKey, params))
+      withKeyFallback(db, "tavily_crawl", (apiKey) => tavilyClient.crawl(apiKey, params))
   );
 
   server.tool(
@@ -581,7 +613,7 @@ function createMcpServer(kv: KVNamespace) {
         .describe("Whether to return external links in the final response"),
     },
     async (params) =>
-      withKeyFallback(kv, "tavily_map", (apiKey) => tavilyClient.map(apiKey, params))
+      withKeyFallback(db, "tavily_map", (apiKey) => tavilyClient.map(apiKey, params))
   );
 
   server.tool(
@@ -598,11 +630,11 @@ function createMcpServer(kv: KVNamespace) {
         ),
     },
     async (params) =>
-      withKeyFallback(kv, "tavily_research", async (apiKey) => {
+      withKeyFallback(db, "tavily_research", async (apiKey) => {
         const result = await tavilyClient.researchAndWait(apiKey, params);
         const maybeId = (result as { request_id?: string }).request_id;
         if (maybeId) {
-          await rememberResearchOwner(kv, maybeId, apiKey);
+          await rememberResearchOwner(db, maybeId, apiKey);
         }
         return result;
       })
@@ -616,7 +648,7 @@ function createMcpServer(kv: KVNamespace) {
 // ---------------------------------------------------------------------------
 async function handleMcp(c: Context<{ Bindings: Env }>) {
   const { req, res } = toReqRes(c.req.raw);
-  const server = createMcpServer(c.env.KV);
+  const server = createMcpServer(c.env.DB);
 
   try {
     const transport = new StreamableHTTPServerTransport({
@@ -667,7 +699,7 @@ async function handleRestPost(c: Context<{ Bindings: Env }>, endpoint: string) {
     body = {};
   }
 
-  const result = await restWithKeyFallback(c.env.KV, endpoint, "POST", body);
+  const result = await restWithKeyFallback(c.env.DB, endpoint, "POST", body);
   if (!result.ok) {
     return c.json(result.data, result.status as 503);
   }
@@ -675,7 +707,7 @@ async function handleRestPost(c: Context<{ Bindings: Env }>, endpoint: string) {
   if (endpoint === "/research") {
     const requestId = (result.data as { request_id?: string } | null)?.request_id;
     if (requestId) {
-      await rememberResearchOwner(c.env.KV, requestId, result.apiKey);
+      await rememberResearchOwner(c.env.DB, requestId, result.apiKey);
     }
   }
 
@@ -690,9 +722,9 @@ app.post("/research", (c) => handleRestPost(c, "/research"));
 
 app.get("/research/:requestId", async (c) => {
   const requestId = c.req.param("requestId");
-  const owner = await lookupResearchOwner(c.env.KV, requestId);
+  const owner = await lookupResearchOwner(c.env.DB, requestId);
   const result = await restWithKeyFallback(
-    c.env.KV,
+    c.env.DB,
     `/research/${encodeURIComponent(requestId)}`,
     "GET",
     undefined,
@@ -706,7 +738,7 @@ app.get("/research/:requestId", async (c) => {
 
 app.get("/usage", async (c) => {
   // Aggregated pool view shaped like Tavily /usage (not a single upstream key).
-  const keys = await listKeys(c.env.KV);
+  const keys = await listKeys(c.env.DB);
   const limit = keys.reduce((sum, k) => sum + (k.creditLimit || 0), 0);
   const usage = keys.reduce((sum, k) => sum + (k.creditUsage || Math.max(0, (k.creditLimit || 0) - (k.creditRemaining || 0))), 0);
   return c.json({
@@ -735,7 +767,7 @@ app.post("/api/keys", async (c) => {
     if (!body.apiKey) {
       return c.json({ error: "Missing 'apiKey' in request body" }, 400);
     }
-    const info = await addKey(c.env.KV, body.apiKey, body.note);
+    const info = await addKey(c.env.DB, body.apiKey, body.note);
     return c.json({ success: true, key: info });
   } catch (err: unknown) {
     const message = err instanceof Error ? err.message : String(err);
@@ -749,7 +781,7 @@ app.delete("/api/keys", async (c) => {
     if (!body.apiKey) {
       return c.json({ error: "Missing 'apiKey' in request body" }, 400);
     }
-    await deleteKey(c.env.KV, body.apiKey);
+    await deleteKey(c.env.DB, body.apiKey);
     return c.json({ success: true, deleted: body.apiKey });
   } catch (err: unknown) {
     const message = err instanceof Error ? err.message : String(err);
@@ -768,25 +800,25 @@ app.post("/api/keys/sync", async (c) => {
     const force = body.force === true;
 
     if (body.apiKey) {
-      const key = await syncKeyUsage(c.env.KV, body.apiKey, { force });
+      const key = await syncKeyUsage(c.env.DB, body.apiKey, { force });
       return c.json({
         success: true,
         synced: key.skipped ? 0 : 1,
         skipped: key.skipped ? 1 : 0,
         key,
-        keys: await listKeys(c.env.KV),
-        settings: await getPoolConfig(c.env.KV),
+        keys: await listKeys(c.env.DB),
+        settings: await getPoolConfig(c.env.DB),
       });
     }
 
-    const result = await syncAllUsage(c.env.KV, { force });
-    const keys = await listKeys(c.env.KV);
+    const result = await syncAllUsage(c.env.DB, { force });
+    const keys = await listKeys(c.env.DB);
     return c.json({
       success: true,
       synced: result.synced,
       skipped: result.skipped,
       keys,
-      settings: await getPoolConfig(c.env.KV),
+      settings: await getPoolConfig(c.env.DB),
     });
   } catch (err: unknown) {
     const message = err instanceof Error ? err.message : String(err);
@@ -798,10 +830,10 @@ app.get("/api/keys", async (c) => {
   try {
     // refresh=1 only schedules a soft sync (respects interval). Use POST /api/keys/sync?force for hard refresh.
     const refresh = c.req.query("refresh") === "1" || c.req.query("refresh") === "true";
-    if (refresh || (await hasStaleUsage(c.env.KV))) {
-      c.executionCtx.waitUntil(syncAllUsage(c.env.KV, { force: false }));
+    if (refresh || (await hasStaleUsage(c.env.DB))) {
+      c.executionCtx.waitUntil(syncAllUsage(c.env.DB, { force: false }));
     }
-    const [keys, settings] = await Promise.all([listKeys(c.env.KV), getPoolConfig(c.env.KV)]);
+    const [keys, settings] = await Promise.all([listKeys(c.env.DB), getPoolConfig(c.env.DB)]);
     return c.json({ keys, settings, usageSyncIntervalPresets: USAGE_SYNC_INTERVAL_PRESETS });
   } catch (err: unknown) {
     const message = err instanceof Error ? err.message : String(err);
@@ -811,7 +843,7 @@ app.get("/api/keys", async (c) => {
 
 app.get("/api/settings", async (c) => {
   try {
-    const settings = await getPoolConfig(c.env.KV);
+    const settings = await getPoolConfig(c.env.DB);
     return c.json({
       settings,
       strategies: LOAD_BALANCE_STRATEGIES,
@@ -825,27 +857,42 @@ app.get("/api/settings", async (c) => {
 
 app.put("/api/settings", async (c) => {
   try {
-    const body = (await c.req.json()) as {
-      strategy?: string;
-      usageSyncIntervalSecs?: number;
-      resetCounters?: boolean;
-    };
+    const body = (await c.req.json()) as Partial<PoolConfig> & { resetCounters?: boolean };
     if (body.strategy && !LOAD_BALANCE_STRATEGIES.includes(body.strategy as LoadBalanceStrategy)) {
       return c.json({ error: "Invalid strategy" }, 400);
     }
-    await setPoolConfig(c.env.KV, {
+    await setPoolConfig(c.env.DB, {
       strategy: body.strategy as LoadBalanceStrategy | undefined,
       usageSyncIntervalSecs: body.usageSyncIntervalSecs,
+      maxNetworkFailures: body.maxNetworkFailures,
+      quotaProbeLeadSecs: body.quotaProbeLeadSecs,
+      costSearch: body.costSearch,
+      costExtract: body.costExtract,
+      costCrawl: body.costCrawl,
+      costMap: body.costMap,
+      costResearch: body.costResearch,
     });
     if (body.resetCounters) {
-      await resetRequestCounts(c.env.KV);
+      await resetRequestCounts(c.env.DB);
     }
     return c.json({
       success: true,
-      settings: await getPoolConfig(c.env.KV),
-      keys: await listKeys(c.env.KV),
+      settings: await getPoolConfig(c.env.DB),
+      keys: await listKeys(c.env.DB),
       usageSyncIntervalPresets: USAGE_SYNC_INTERVAL_PRESETS,
     });
+  } catch (err: unknown) {
+    const message = err instanceof Error ? err.message : String(err);
+    return c.json({ error: message }, 500);
+  }
+});
+
+app.post("/api/keys/reactivate", async (c) => {
+  try {
+    const body = (await c.req.json()) as { apiKey?: string };
+    if (!body.apiKey) return c.json({ error: "Missing apiKey" }, 400);
+    const key = await reactivateKey(c.env.DB, body.apiKey);
+    return c.json({ success: true, key, keys: await listKeys(c.env.DB) });
   } catch (err: unknown) {
     const message = err instanceof Error ? err.message : String(err);
     return c.json({ error: message }, 500);
@@ -861,15 +908,32 @@ app.get("/", (c) => {
   return c.text("ok", 200);
 });
 
-async function scheduled(_controller: ScheduledController, env: Env): Promise<void> {
+async function scheduled(controller: ScheduledController, env: Env): Promise<void> {
+  // Single hourly cron: run due jobs, skip the rest.
+  const scheduledAt = new Date(controller.scheduledTime);
+  const utcHour = scheduledAt.getUTCHours();
   try {
-    // Soft sync: skips keys still within usageSyncIntervalSecs.
-    const result = await syncAllUsage(env.KV, { force: false });
+    const deprecated = await probeDeprecatedKeys(env.DB);
     console.log(
-      `[scheduled] usage sync done: synced=${result.synced} skipped=${result.skipped}`
+      `[scheduled] deprecated probe: probed=${deprecated.probed} revived=${deprecated.revived} skipped=${deprecated.skipped}`
     );
+
+    // Exhausted probe itself skips keys not near quota_reset_at.
+    const exhausted = await probeExhaustedKeys(env.DB);
+    console.log(
+      `[scheduled] exhausted probe: probed=${exhausted.probed} revived=${exhausted.revived} skipped=${exhausted.skipped}`
+    );
+
+    if (utcHour === 0) {
+      const result = await syncAllUsage(env.DB, { force: false });
+      console.log(
+        `[scheduled] usage sync done: synced=${result.synced} skipped=${result.skipped}`
+      );
+    } else {
+      console.log(`[scheduled] usage sync skipped (utcHour=${utcHour}, only at 00:00 UTC)`);
+    }
   } catch (err) {
-    console.error("[scheduled] usage sync failed:", err);
+    console.error("[scheduled] failed:", err);
   }
 }
 

@@ -114,7 +114,16 @@ const CSS = `
   }
   .badge.active { background: var(--ok-bg); color: var(--ok); }
   .badge.exhausted { background: var(--bad-bg); color: var(--bad); }
+  .badge.deprecated { background: #ede9fe; color: #6d28d9; }
   .badge.cooling { background: var(--warn-bg); color: var(--warn); }
+  .field-grid {
+    display: grid; grid-template-columns: repeat(3, minmax(0,1fr)); gap: 10px; margin-top: 12px;
+  }
+  .field label { display: block; font-size: 12px; color: var(--muted); margin-bottom: 4px; }
+  .field input {
+    width: 100%; border: 1px solid var(--line); border-radius: 10px; padding: 8px 10px;
+    font: inherit; background: #fff;
+  }
   .meta { color: var(--muted); font-size: 12px; line-height: 1.5; }
   .bar { height: 8px; border-radius: 999px; background: #e2e8f0; overflow: hidden; margin: 8px 0 6px; }
   .bar > i { display: block; height: 100%; background: linear-gradient(90deg, #0f766e, #2dd4bf); }
@@ -128,6 +137,7 @@ const CSS = `
     .strategies { grid-template-columns: 1fr; }
     .key { grid-template-columns: 1fr; }
     .actions { justify-content: flex-start; }
+    .field-grid { grid-template-columns: 1fr 1fr; }
   }
 `;
 
@@ -177,8 +187,21 @@ const HTML = `<!doctype html>
       <div class="strategies" id="strategies"></div>
       <div class="sync-block">
         <h2 style="font-size:15px;margin:0 0 4px">Credit sync interval</h2>
-        <div class="meta">Minimum age before a key is eligible again. Pool sync is always one-by-one with a few seconds between real <code>/usage</code> calls (never concurrent). Cron + soft Sync respect this; Force sync only bypasses the age check.</div>
+        <div class="meta">Minimum age before a key is eligible for soft <code>/usage</code> sync. Pool sync is one-by-one with gaps. Success calls deduct local credits (response cost, else defaults below).</div>
         <div class="chips" id="syncIntervalChips"></div>
+      </div>
+      <div class="sync-block">
+        <h2 style="font-size:15px;margin:0 0 4px">Failure &amp; costs</h2>
+        <div class="meta">Network/auth failures are counted separately from quota exhaustion. Deprecated keys are probed hourly; exhausted keys are probed near monthly reset (UTC 1st).</div>
+        <div class="field-grid">
+          <div class="field"><label>Max network failures</label><input id="maxFailures" type="number" min="1" max="100" /></div>
+          <div class="field"><label>Quota probe lead (sec)</label><input id="quotaLead" type="number" min="0" /></div>
+          <div class="field"><label>Cost search</label><input id="costSearch" type="number" min="0" /></div>
+          <div class="field"><label>Cost extract</label><input id="costExtract" type="number" min="0" /></div>
+          <div class="field"><label>Cost crawl</label><input id="costCrawl" type="number" min="0" /></div>
+          <div class="field"><label>Cost map</label><input id="costMap" type="number" min="0" /></div>
+          <div class="field"><label>Cost research</label><input id="costResearch" type="number" min="0" /></div>
+        </div>
       </div>
       <div class="toolbar">
         <button class="ghost" onclick="resetCounters()">Reset request counters</button>
@@ -217,27 +240,27 @@ const HTML = `<!doctype html>
 <script>
 const ADMIN_STORAGE = "tavilyProxyAdminKey";
 const STRATEGY_META = {
+  most_remaining: {
+    title: "Most remaining",
+    desc: "Prefer higher local remaining credits. Best now that success deducts usage."
+  },
   least_requests: {
     title: "Least requests",
-    desc: "Pick the key with the fewest proxy picks. Best for even traffic."
+    desc: "Fewest proxy picks first; ties break on remaining credits."
   },
   round_robin: {
     title: "Round robin",
-    desc: "Rotate through healthy keys in a fixed order."
-  },
-  most_remaining: {
-    title: "Most remaining",
-    desc: "Prefer keys with more remaining credits."
+    desc: "Rotate healthy keys in order (skips flaky keys with open failures)."
   },
   lru: {
     title: "LRU",
-    desc: "Pick the least recently used healthy key."
+    desc: "Least recently used; ties prefer more remaining / fewer failures."
   }
 };
 
 var latestKeys = [];
-var currentStrategy = "least_requests";
-var selectedStrategy = "least_requests";
+var currentStrategy = "most_remaining";
+var selectedStrategy = "most_remaining";
 var selectedSyncInterval = 86400;
 var syncIntervalPresets = [900, 1800, 3600, 10800, 21600, 43200, 86400];
 
@@ -363,10 +386,22 @@ function init() {
 }
 
 function statusBadge(key) {
-  if (key.cooldownUntil > Math.floor(Date.now() / 1000)) {
+  if (key.status === "deprecated") {
+    return '<span class="badge deprecated">deprecated</span>';
+  }
+  if (key.status === "active" && key.cooldownUntil > Math.floor(Date.now() / 1000)) {
     return '<span class="badge cooling">cooling</span>';
   }
   return '<span class="badge ' + key.status + '">' + key.status + "</span>";
+}
+
+function formatReset(secs) {
+  if (!secs) return "-";
+  try {
+    return new Date(secs * 1000).toISOString().slice(0, 10) + " UTC";
+  } catch (e) {
+    return "-";
+  }
 }
 
 function creditBlock(key) {
@@ -402,8 +437,10 @@ function renderStats(keys) {
   }).length;
   var remaining = keys.reduce(function (sum, k) { return sum + (Number(k.creditRemaining) || 0); }, 0);
   var requests = keys.reduce(function (sum, k) { return sum + (Number(k.requestCount) || 0); }, 0);
+  var deprecated = keys.filter(function (k) { return k.status === "deprecated"; }).length;
+  var exhausted = keys.filter(function (k) { return k.status === "exhausted"; }).length;
   document.getElementById("stats").innerHTML =
-    '<div class="stat"><div class="k">Keys</div><div class="v">' + total + '</div><div class="h">in pool</div></div>' +
+    '<div class="stat"><div class="k">Keys</div><div class="v">' + total + '</div><div class="h">dep ' + deprecated + ' · exh ' + exhausted + '</div></div>' +
     '<div class="stat"><div class="k">Healthy</div><div class="v">' + active + '</div><div class="h">ready</div></div>' +
     '<div class="stat"><div class="k">Remaining</div><div class="v">' + remaining + '</div><div class="h">credits</div></div>' +
     '<div class="stat"><div class="k">Requests</div><div class="v">' + requests + '</div><div class="h">proxy picks</div></div>';
@@ -411,7 +448,7 @@ function renderStats(keys) {
 
 function renderStrategies() {
   var root = document.getElementById("strategies");
-  var order = ["least_requests", "round_robin", "most_remaining", "lru"];
+  var order = ["most_remaining", "least_requests", "round_robin", "lru"];
   root.innerHTML = "";
   order.forEach(function (id) {
     var meta = STRATEGY_META[id];
@@ -453,6 +490,9 @@ function renderKeys(keys) {
       "</div>" +
       "<div>" + creditBlock(k) +
         '<div class="meta" style="margin-top:6px">picks ' + (k.requestCount || 0) +
+        " · net fails " + (k.consecutiveNetworkFailures || 0) +
+        " · err " + escapeHtml(k.lastErrorType || "none") +
+        (k.quotaResetAt ? " · reset " + formatReset(k.quotaResetAt) : "") +
         " · last used " + timeAgo(k.lastUsedAt) +
         " · synced " + timeAgo(k.creditSyncedAt) + "</div>" +
       "</div>" +
@@ -463,11 +503,18 @@ function renderKeys(keys) {
     usageBtn.className = "ghost";
     usageBtn.textContent = "Usage";
     usageBtn.onclick = function () { syncOne(k.apiKey, usageBtn); };
+    actions.appendChild(usageBtn);
+    if (k.status === "deprecated" || k.status === "exhausted") {
+      var reactBtn = document.createElement("button");
+      reactBtn.className = "soft";
+      reactBtn.textContent = "Enable";
+      reactBtn.onclick = function () { reactivate(k.apiKey, reactBtn); };
+      actions.appendChild(reactBtn);
+    }
     var delBtn = document.createElement("button");
     delBtn.className = "danger";
     delBtn.textContent = "Delete";
     delBtn.onclick = function () { deleteKey(k.apiKey); };
-    actions.appendChild(usageBtn);
     actions.appendChild(delBtn);
     root.appendChild(el);
   });
@@ -490,6 +537,17 @@ function renderSyncIntervalChips() {
   });
 }
 
+function setInputValue(id, value) {
+  var el = document.getElementById(id);
+  if (el) el.value = String(value);
+}
+
+function numInput(id, fallback) {
+  var el = document.getElementById(id);
+  var n = el ? Number(el.value) : NaN;
+  return Number.isFinite(n) ? n : fallback;
+}
+
 function applySettings(settings, presets) {
   if (!settings) return;
   if (Array.isArray(presets) && presets.length) {
@@ -505,8 +563,33 @@ function applySettings(settings, presets) {
       syncIntervalPresets = syncIntervalPresets.concat([selectedSyncInterval]).sort(function (a, b) { return a - b; });
     }
   }
+  setInputValue("maxFailures", settings.maxNetworkFailures != null ? settings.maxNetworkFailures : 5);
+  setInputValue("quotaLead", settings.quotaProbeLeadSecs != null ? settings.quotaProbeLeadSecs : 3600);
+  setInputValue("costSearch", settings.costSearch != null ? settings.costSearch : 1);
+  setInputValue("costExtract", settings.costExtract != null ? settings.costExtract : 1);
+  setInputValue("costCrawl", settings.costCrawl != null ? settings.costCrawl : 1);
+  setInputValue("costMap", settings.costMap != null ? settings.costMap : 1);
+  setInputValue("costResearch", settings.costResearch != null ? settings.costResearch : 15);
   renderStrategies();
   renderSyncIntervalChips();
+}
+
+function settingsPayload(extra) {
+  var body = {
+    strategy: selectedStrategy,
+    usageSyncIntervalSecs: selectedSyncInterval,
+    maxNetworkFailures: numInput("maxFailures", 5),
+    quotaProbeLeadSecs: numInput("quotaLead", 3600),
+    costSearch: numInput("costSearch", 1),
+    costExtract: numInput("costExtract", 1),
+    costCrawl: numInput("costCrawl", 1),
+    costMap: numInput("costMap", 1),
+    costResearch: numInput("costResearch", 15)
+  };
+  if (extra) {
+    Object.keys(extra).forEach(function (k) { body[k] = extra[k]; });
+  }
+  return body;
 }
 
 function saveSettings() {
@@ -515,10 +598,7 @@ function saveSettings() {
   setMsg("settingsMsg", "Saving...");
   api("/api/settings", {
     method: "PUT",
-    body: JSON.stringify({
-      strategy: selectedStrategy,
-      usageSyncIntervalSecs: selectedSyncInterval
-    })
+    body: JSON.stringify(settingsPayload())
   })
     .then(handle)
     .then(function (data) {
@@ -535,11 +615,7 @@ function resetCounters() {
   setMsg("settingsMsg", "Resetting...");
   api("/api/settings", {
     method: "PUT",
-    body: JSON.stringify({
-      strategy: selectedStrategy,
-      usageSyncIntervalSecs: selectedSyncInterval,
-      resetCounters: true
-    })
+    body: JSON.stringify(settingsPayload({ resetCounters: true }))
   })
     .then(handle)
     .then(function (data) {
@@ -548,6 +624,18 @@ function resetCounters() {
       setMsg("settingsMsg", "Counters reset");
     })
     .catch(function (e) { setMsg("settingsMsg", e.message, true); });
+}
+
+function reactivate(apiKey, btn) {
+  btn.disabled = true;
+  api("/api/keys/reactivate", { method: "POST", body: JSON.stringify({ apiKey: apiKey }) })
+    .then(handle)
+    .then(function (data) {
+      renderKeys(data.keys || []);
+      setMsg("listMsg", "Key enabled");
+    })
+    .catch(function (e) { setMsg("listMsg", e.message, true); })
+    .finally(function () { btn.disabled = false; });
 }
 
 function addKey() {

@@ -186,3 +186,47 @@ export async function usage(apiKey: string): Promise<{ limit: number; remaining:
   const used = data.key.usage;
   return { limit, remaining: Math.max(0, limit - used) };
 }
+
+/**
+ * Best-effort parse of credits consumed from a Tavily response body.
+ * Returns null when no usable field is present (caller should use defaults).
+ */
+export function extractCreditsUsed(data: unknown): number | null {
+  if (!data || typeof data !== "object") return null;
+  const obj = data as Record<string, unknown>;
+
+  const candidates: unknown[] = [
+    obj.credits_used,
+    obj.creditsUsed,
+    obj.request_cost,
+    obj.requestCost,
+    obj.credit_usage,
+    obj.creditUsage,
+    obj.usage,
+    obj.cost,
+  ];
+
+  if (obj.usage && typeof obj.usage === "object") {
+    const nested = obj.usage as Record<string, unknown>;
+    candidates.push(nested.credits, nested.credits_used, nested.total, nested.cost);
+  }
+
+  for (const value of candidates) {
+    if (typeof value === "number" && Number.isFinite(value) && value >= 0) {
+      return Math.floor(value);
+    }
+    if (typeof value === "string" && value.trim() !== "") {
+      const n = Number(value);
+      if (Number.isFinite(n) && n >= 0) return Math.floor(n);
+    }
+  }
+  return null;
+}
+
+export function endpointFromPath(path: string): "search" | "extract" | "crawl" | "map" | "research" {
+  if (path.startsWith("/extract")) return "extract";
+  if (path.startsWith("/crawl")) return "crawl";
+  if (path.startsWith("/map")) return "map";
+  if (path.startsWith("/research")) return "research";
+  return "search";
+}

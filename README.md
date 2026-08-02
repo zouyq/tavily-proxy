@@ -1,72 +1,34 @@
 # Tavily-Proxy
 
-<p align="center">
-  <img src="https://img.shields.io/badge/TypeScript-3178C6?logo=typescript&logoColor=white" alt="TypeScript" />
-  <img src="https://img.shields.io/badge/Cloudflare%20Workers-F38020?logo=cloudflare&logoColor=white" alt="Cloudflare Workers" />
-  <img src="https://img.shields.io/badge/Cloudflare%20KV-F38020?logo=cloudflare&logoColor=white" alt="Cloudflare KV" />
-  <img src="https://img.shields.io/badge/Hono-E36002?logo=hono&logoColor=white" alt="Hono" />
-  <img src="https://img.shields.io/badge/MCP%20SDK-000000" alt="MCP SDK" />
-</p>
+基于 Cloudflare Workers + D1 的 [Tavily](https://tavily.com) **MCP / REST** 代理，支持多 Key 池、本地扣额度与失败隔离。
 
-Cloudflare Worker drop-in proxy for official [Tavily](https://tavily.com) **MCP** and **REST** APIs, with a multi-key pool (health-aware load balancing).
+仓库：[github.com/zouyq/tavily-proxy](https://github.com/zouyq/tavily-proxy)
 
-Repository: [github.com/zouyq/tavily-proxy](https://github.com/zouyq/tavily-proxy)
+## 功能
 
-## Auth: API_TOKEN ≠ ADMIN_KEY
+- 官方兼容工具名与 REST 路径（`tavily_search` 等）
+- **API_TOKEN**（客户端）与 **ADMIN_KEY**（管理后台）分离
+- Key 池存 **D1**：负载均衡、成功扣费、网络失败废弃、额度耗尽隔离
+- 每小时 Cron：探测废弃 / 临近重置的耗尽 Key；UTC 0 点软同步额度
+- `GET /` 仅返回 `ok`
 
-| Secret | Used by | Purpose |
-|--------|---------|---------|
-| `API_TOKEN` | MCP / REST clients | Drop-in replacement for Tavily `tavilyApiKey` / Bearer |
-| `ADMIN_KEY` | `/admin` management API (`/api/keys*`) | Add/delete pool keys, sync usage |
+## 鉴权
 
-Client `API_TOKEN` **cannot** open or call the admin API. Keep them as two different secrets.
+| Secret | 用途 |
+|--------|------|
+| `API_TOKEN` | MCP / REST 客户端（可当作官方 `tavilyApiKey`） |
+| `ADMIN_KEY` | `/admin` 与 `/api/*` 管理接口 |
 
-Legacy: if `API_TOKEN` is unset, `AUTH_KEY` is still accepted as the client token. `ADMIN_KEY` is always required for admin.
+二者必须不同。未设置 `API_TOKEN` 时可用旧名 `AUTH_KEY` 作为客户端令牌。
 
 ```bash
 npx wrangler secret put API_TOKEN
 npx wrangler secret put ADMIN_KEY
 ```
 
-## Drop-in compatibility
+## 快速使用
 
-| Official | This proxy |
-|----------|------------|
-| `https://mcp.tavily.com/mcp/?tavilyApiKey=<tvly-...>` | `https://your-worker.workers.dev/mcp/?tavilyApiKey=<API_TOKEN>` |
-| `https://api.tavily.com` + `Authorization: Bearer tvly-...` | `https://your-worker.workers.dev` + `Authorization: Bearer <API_TOKEN>` |
-
-Upstream Tavily calls always use real `tvly-...` keys from the KV pool.
-
-### Implemented (aligned with public Tavily API)
-
-| Surface | Paths / tools |
-|---------|----------------|
-| MCP | `tavily_search`, `tavily_extract`, `tavily_crawl`, `tavily_map`, `tavily_research` |
-| REST | `POST /search`, `/extract`, `/crawl`, `/map`, `/research`, `GET /research/:requestId`, `GET /usage` (pool aggregate) |
-
-### Not implemented (official extras)
-
-| Capability | Notes |
-|------------|--------|
-| Research SSE streaming (`stream: true`) | MCP research uses polling; REST does not proxy SSE streams |
-| Official `/usage` per-key semantics for clients | Client `GET /usage` returns **aggregated pool** stats; per-key live usage is in the admin UI via Tavily `GET /usage` |
-| Enterprise key APIs | generate / deactivate / key-info / org-usage |
-| Keyless / x402 / OAuth remote MCP login | Out of scope for this Worker |
-| Request attribution headers | `X-Project-ID` / `X-Session-Id` / `X-Human-Id` not forwarded yet |
-
-## Features
-
-- Separate **API_TOKEN** and **ADMIN_KEY**
-- Official-compatible MCP tool names + REST paths
-- Key pool with 432 / 429 / 401-403 health routing
-- **Load balancing strategies** (admin-configurable): `least_requests` (default), `round_robin`, `most_remaining`, `lru`
-- **Credit sync**: default once per day; Cron Trigger + soft Sync; **serial + staggered** `/usage` calls (never concurrent across the pool)
-- Admin console: per-key credits, request picks, strategy / sync-interval picker
-- Minimal `GET /` response (`ok`) — no endpoint disclosure
-
-## Usage
-
-### MCP client
+**MCP**
 
 ```json
 {
@@ -82,158 +44,50 @@ Upstream Tavily calls always use real `tvly-...` keys from the KV pool.
 }
 ```
 
-### REST client
+**REST**
 
 ```bash
 curl -X POST 'https://your-worker.workers.dev/search' \
-  -H 'Content-Type: application/json' \
   -H 'Authorization: Bearer YOUR_API_TOKEN' \
+  -H 'Content-Type: application/json' \
   -d '{"query":"latest AI news","max_results":5}'
 ```
 
-### Admin panel
+**管理后台**：打开 `/admin`，用 `ADMIN_KEY` 登录，添加 `tvly-...` Key。
 
-1. Redeploy after setting secrets (`wrangler deploy`) so the Worker actually sees them.
-2. Open `https://your-worker.workers.dev/admin` — public page only shows a password box.
-3. Sign in with **ADMIN_KEY** (not `API_TOKEN`). If `ADMIN_KEY` is unset, legacy `AUTH_KEY` is accepted for admin only.
-4. Add real `tvly-...` keys. Credits refresh via daily Cron (paid plan) or **Sync usage** / per-key **Usage**.
-
-If sign-in fails with “Invalid credentials”:
-- Confirm the secret name is exactly `ADMIN_KEY` (or you are typing the legacy `AUTH_KEY` value when `ADMIN_KEY` is empty).
-- Confirm you redeployed after creating the secret.
-- Confirm you are hitting the same Worker/environment where the secret was set (production vs preview).
-
-Admin API examples:
-
-```bash
-# List keys (soft background sync if stale; never concurrent /usage fan-out)
-curl 'https://your-worker.workers.dev/api/keys' \
-  -H 'x-admin-key: YOUR_ADMIN_KEY'
-
-# Soft sync all (skips fresh keys; serial + staggered)
-curl -X POST 'https://your-worker.workers.dev/api/keys/sync' \
-  -H 'Content-Type: application/json' \
-  -H 'x-admin-key: YOUR_ADMIN_KEY' \
-  -d '{}'
-
-# Force sync all (still serial + staggered; bypasses age check only)
-curl -X POST 'https://your-worker.workers.dev/api/keys/sync' \
-  -H 'Content-Type: application/json' \
-  -H 'x-admin-key: YOUR_ADMIN_KEY' \
-  -d '{"force":true}'
-
-# Force sync one key
-curl -X POST 'https://your-worker.workers.dev/api/keys/sync' \
-  -H 'Content-Type: application/json' \
-  -H 'x-admin-key: YOUR_ADMIN_KEY' \
-  -d '{"apiKey":"tvly-xxx","force":true}'
-```
-
-## Setup (Cloudflare)
+## 部署
 
 [![Deploy to Cloudflare Workers](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/zouyq/tavily-proxy)
 
-1. Create and bind a KV namespace.
-2. Set secrets: `API_TOKEN`, `ADMIN_KEY` (different values).
-3. Redeploy.
-4. Open `/admin` with `ADMIN_KEY`, add pool keys.
-5. Point clients at the Worker with `API_TOKEN`.
+1. 创建 D1，写入 `wrangler.toml` 的 `database_id`，绑定名 `DB`
+2. `npx wrangler d1 migrations apply tavily-proxy-db --remote`
+3. 设置 `API_TOKEN` / `ADMIN_KEY` 后 `npx wrangler deploy`
+4. 打开 `/admin` 添加上游 Key
 
-Local:
+本地：
 
 ```bash
-# .dev.vars
-API_TOKEN=dev-api-token
-ADMIN_KEY=dev-admin-key
+# .dev.vars（勿提交）
+API_TOKEN=...
+ADMIN_KEY=...
 
 npm install
+npx wrangler d1 migrations apply tavily-proxy-db --local
 npm run dev
 ```
 
-> **Research:** `tavily_research` polls upstream and may run for minutes — prefer paid Workers / longer timeouts. Or use REST `POST /research` + `GET /research/:id`.
+## 池与策略（摘要）
 
-## Key pool behavior
+- 健康 Key：`active`、未冷却、有剩余额度；优先无连续网络失败的 Key
+- 成功：优先按响应消耗字段扣费，否则用后台默认成本；扣尽 → `exhausted`（下月 UTC 1 日重置）
+- `432` → 额度耗尽；`429` → 冷却；`401/403/5xx/网络` → 累计失败 → `deprecated`
+- 策略：`most_remaining`（默认）/ `least_requests` / `round_robin` / `lru`
+- Cron：`0 * * * *`（单条；非到期任务内部跳过）
 
-1. Select a healthy key using the configured strategy (default **least_requests** for even spread)
-2. `432` → exhausted until next UTC month  
-3. `429` → cooldown (`Retry-After`, default 60s)  
-4. `401/403` → exhausted, try next  
-5. Credits are display fields synced from Tavily `/usage` (admin / lazy sync / cron), **throttled** so `/usage` is not called too often
+## 接口
 
-| Strategy | Behavior |
-|----------|----------|
-| `least_requests` | Fewest proxy picks first (most even) |
-| `round_robin` | Rotate in stable key order |
-| `most_remaining` | Prefer higher remaining credits |
-| `lru` | Least recently used |
-
-### Credit sync (throttled + staggered)
-
-Default interval **1 day** (min 15m). Tavily `GET /usage` is **never** called in parallel for the pool:
-
-1. Exclusive lock — only one sync-all at a time  
-2. One key at a time (oldest credit display first)  
-3. ~3–5s randomized gap between real `/usage` calls  
-4. Soft sync skips keys still within the interval  
-
-| Source | Behavior |
-|--------|----------|
-| Cron Trigger (`0 0 * * *`) | Daily soft sync at 00:00 UTC (paid Workers) |
-| Open admin / `GET /api/keys` | Soft sync if any key is stale |
-| **Sync usage** | Soft: only stale keys |
-| **Force sync** / per-key **Usage** | Bypass age check (still serial + staggered for all-keys) |
-
-Configure interval in `/admin` → Credit sync interval, or:
-
-```bash
-curl -X PUT 'https://your-worker.workers.dev/api/settings' \
-  -H 'Content-Type: application/json' \
-  -H 'x-admin-key: YOUR_ADMIN_KEY' \
-  -d '{"strategy":"least_requests","usageSyncIntervalSecs":86400}'
-```
-
-### Cron Triggers (Workers scheduled tasks)
-
-Cloudflare **Cron Triggers** invoke the Worker `scheduled` handler on a schedule (not via HTTP).
-
-1. Declare the schedule in `wrangler.toml`:
-
-```toml
-[triggers]
-crons = ["0 0 * * *"]   # minute hour day month weekday (UTC)
-```
-
-2. Export a `scheduled` handler (this repo already does — it soft-syncs credits):
-
-```ts
-export default {
-  fetch: app.fetch,
-  scheduled, // → syncAllUsage(env.KV, { force: false })
-};
-```
-
-3. Deploy so the trigger is registered:
-
-```bash
-npx wrangler deploy
-```
-
-4. In the dashboard: Worker → **Triggers** → **Cron Triggers** (view / edit / manual “Trigger”).
-
-Notes:
-
-- Cron requires a **paid** Workers plan (Free does not run schedules).
-- `wrangler dev` does not fire cron on a wall clock; use dashboard **Trigger** or deploy to test.
-- Expression is UTC. Examples: `0 * * * *` hourly, `0 0 * * *` daily midnight, `0 0 * * 1` Mondays.
-
-## Endpoints (reference)
-
-| Auth | Method | Path | Description |
-|------|--------|------|-------------|
-| public | `GET` | `/` | Returns plain `ok` |
-| public | `GET` | `/admin` | Admin HTML shell |
-| `ADMIN_KEY` | `*` | `/api/keys*` | Pool management + usage sync |
-| `API_TOKEN` | `POST` | `/mcp` | MCP Streamable HTTP |
-| `API_TOKEN` | `POST` | `/search` `/extract` `/crawl` `/map` `/research` | REST proxy |
-| `API_TOKEN` | `GET` | `/research/:requestId` | Research status |
-| `API_TOKEN` | `GET` | `/usage` | Aggregated pool usage |
+| 鉴权 | 路径 |
+|------|------|
+| 公开 | `GET /`、`GET /admin` |
+| `ADMIN_KEY` | `/api/keys*`、`/api/settings` |
+| `API_TOKEN` | `POST /mcp`、`POST /search|extract|crawl|map|research`、`GET /research/:id`、`GET /usage` |

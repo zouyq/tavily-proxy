@@ -1,7 +1,7 @@
 {
   "name": "tavily-proxy",
   "version": "1.2.0",
-  "description": "Drop-in Tavily MCP + REST proxy on Cloudflare Workers with separate API/admin secrets and key pool",
+  "description": "Drop-in Tavily MCP + REST proxy on Cloudflare Workers with D1 key pool, dual failure types, and local credit deduction",
   "main": "src/index.ts",
   "repository": {
     "type": "git",
