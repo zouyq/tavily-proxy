@@ -54,12 +54,26 @@ type Env = {
   ADMIN_KEY?: string;
   /** @deprecated Prefer API_TOKEN. Kept as fallback for existing deployments. */
   AUTH_KEY?: string;
+  /** Requests per token per minute proxied upstream (0 = unlimited). Default 120. */
+  RATE_LIMIT_PER_MIN?: string;
 };
 
 /** Fallback cooldown when Retry-After is missing/not parseable. */
 const DEFAULT_COOLDOWN_SECS = 60;
 /** Cap a single 429 cooldown so a long Retry-After cannot sideline a key forever. */
 const MAX_COOLDOWN_SECS = 3600;
+
+/** Proxy-side per-token ceiling (requests / minute). 0 disables. */
+const DEFAULT_RATE_LIMIT_PER_MIN = 120;
+
+/** Tavily /search hard cap on max_results (docs: 20). */
+const MAX_RESULTS_CAP_UPSTREAM = 20;
+
+/** CORS: open for browser MCP/REST clients; token stays out of cookies. */
+const CORS_ALLOW_ORIGIN = "*";
+const CORS_ALLOW_METHODS = "GET, POST, DELETE, PUT, OPTIONS";
+const CORS_ALLOW_HEADERS = "Authorization, x-api-key, Content-Type, Accept, Mcp-Session-Id, MCP-Protocol-Version, X-Session-Id, X-Human-Id, X-Service-Client";
+const CORS_EXPOSE_HEADERS = "Mcp-Session-Id, Retry-After";
 
 function toolToEndpoint(toolName: string): CostEndpoint {
   if (toolName.includes("extract")) return "extract";
@@ -179,6 +193,88 @@ function extractAdminToken(c: Context<{ Bindings: Env }>): string | null {
   return null;
 }
 
+/**
+ * Constant-time string comparison via SHA-256 digests (available in Workers
+ * without node:crypto). Length of the *digest* is fixed, so timing leaks
+ * nothing about the secrets themselves.
+ */
+async function timingSafeSecretEqual(a: string, b: string): Promise<boolean> {
+  const enc = new TextEncoder();
+  const [da, db] = await Promise.all([
+    crypto.subtle.digest("SHA-256", enc.encode(a)),
+    crypto.subtle.digest("SHA-256", enc.encode(b)),
+  ]);
+  const ha = new Uint8Array(da);
+  const hb = new Uint8Array(db);
+  if (ha.length !== hb.length) return false;
+  let diff = 0;
+  for (let i = 0; i < ha.length; i++) diff |= ha[i] ^ hb[i];
+  return diff === 0;
+}
+
+/** Per-token-per-minute ceiling from env. */
+function rateLimitPerMin(env: Env): number {
+  const raw = Number(env.RATE_LIMIT_PER_MIN ?? "");
+  if (Number.isFinite(raw) && raw >= 0) return Math.floor(raw);
+  return DEFAULT_RATE_LIMIT_PER_MIN;
+}
+
+/**
+ * Proxy-side rate limit: one window per (token, minute) row in D1.
+ * Returns an error response when over the limit, null otherwise.
+ */
+async function enforceRateLimit(
+  db: D1Database,
+  token: string,
+  limitPerMin: number
+): Promise<Response | null> {
+  if (limitPerMin <= 0) return null; // disabled
+  const enc = new TextEncoder();
+  const digest = await crypto.subtle.digest("SHA-256", enc.encode("rl:" + token));
+  const tokenHash = [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, "0")).join("");
+  const windowStart = Math.floor(Date.now() / 1000 / 60) * 60;
+
+  try {
+    await db
+      .prepare(
+        `INSERT INTO rate_limits (token_hash, window_start, request_count)
+         VALUES (?, ?, 1)
+         ON CONFLICT(token_hash, window_start)
+         DO UPDATE SET request_count = request_count + 1`
+      )
+      .bind(tokenHash, windowStart)
+      .run();
+    const row = await db
+      .prepare(
+        `SELECT request_count FROM rate_limits WHERE token_hash = ? AND window_start = ?`
+      )
+      .bind(tokenHash, windowStart)
+      .first<{ request_count: number }>();
+    if (row && row.request_count > limitPerMin) {
+      return rateLimitResponse(row.request_count, limitPerMin);
+    }
+  } catch (err) {
+    // Never take the proxy down because the rate-limit table is missing
+    // (e.g. deployment without the migration applied): log and allow.
+    console.error("[ratelimit] bypassed:", err instanceof Error ? err.message : String(err));
+    return null;
+  }
+  return null;
+}
+
+function rateLimitResponse(count: number, limit: number): Response {
+  return new Response(
+    JSON.stringify({
+      detail: {
+        error: `Rate limit exceeded: ${count} requests in this minute (limit ${limit}).`,
+      },
+    }),
+    {
+      status: 429,
+      headers: { "Content-Type": "application/json", "Retry-After": "60" },
+    }
+  );
+}
 function getApiToken(env: Env): string {
   return (env.API_TOKEN || env.AUTH_KEY || "").trim();
 }
@@ -206,6 +302,36 @@ function unauthorizedAdmin() {
 
 const app = new Hono<{ Bindings: Env }>();
 
+/** CORS headers for browser-based MCP/REST clients (no cookies, token in header). */
+function corsHeaders(): Record<string, string> {
+  return {
+    "Access-Control-Allow-Origin": CORS_ALLOW_ORIGIN,
+    "Access-Control-Allow-Methods": CORS_ALLOW_METHODS,
+    "Access-Control-Allow-Headers": CORS_ALLOW_HEADERS,
+    "Access-Control-Expose-Headers": CORS_EXPOSE_HEADERS,
+  };
+}
+
+/**
+ * CORS middleware.
+ * - OPTIONS preflight → 204 + headers (before auth: preflights carry no token).
+ * - Other methods pass through and get CORS headers attached to the response.
+ */
+app.use("*", async (c, next) => {
+  if (c.req.method === "OPTIONS") {
+    return new Response(null, {
+      status: 204,
+      headers: corsHeaders(),
+    });
+  }
+  await next();
+  // c.header() appends to the (read-only) response built by the inner chain —
+  // the Hono-sanctioned way to add CORS to every response, SSE included.
+  for (const [k, v] of Object.entries(corsHeaders())) {
+    c.header(k, v);
+  }
+});
+
 // ---------------------------------------------------------------------------
 // Auth middleware
 //   Public: GET /, GET /admin (HTML shell only)
@@ -228,15 +354,32 @@ app.use("*", async (c, next) => {
       return c.json({ error: "Service unavailable" }, 503);
     }
     const token = extractAdminToken(c);
-    if (!token || token !== adminKey) {
+    // Constant-time compare: never leak secret length/prefix via timing.
+    if (!token || !(await timingSafeSecretEqual(token, adminKey))) {
       return c.json(unauthorizedAdmin(), 401);
+    }
+    // CSRF guard: a mismatched Origin on a state-changing admin call means the
+    // request came from another site, not from the admin console itself.
+    const origin = c.req.header("origin");
+    if (origin && c.req.method !== "GET" && c.req.path !== "/api/auth") {
+      let originHost: string | null = null;
+      let selfHost: string | null = null;
+      try {
+        originHost = new URL(origin).host;
+        selfHost = new URL(c.req.url).host;
+      } catch {
+        originHost = null;
+      }
+      if (originHost && selfHost && originHost !== selfHost) {
+        return c.json({ error: "Cross-origin request rejected" }, 403);
+      }
     }
     return next();
   }
 
   const apiToken = getApiToken(c.env);
   const token = extractApiToken(c);
-  if (!apiToken || !token || token !== apiToken) {
+  if (!apiToken || !token || !(await timingSafeSecretEqual(token, apiToken))) {
     return c.json(
       {
         detail: {
@@ -245,6 +388,12 @@ app.use("*", async (c, next) => {
       },
       401
     );
+  }
+
+  // Proxy-side rate limit (protects the upstream key pool from a leaky token).
+  const limited = await enforceRateLimit(c.env.DB, token, rateLimitPerMin(c.env));
+  if (limited) {
+    return limited;
   }
 
   return next();
@@ -882,9 +1031,16 @@ async function handleSearxngSearch(c: Context<{ Bindings: Env }>) {
     return c.json({ error: "Missing 'q' or 'format=json' parameter" }, 400);
   }
 
+  // SearXNG pageno -> Tavily has no `offset`, so emulate paging by fetching
+  // up to (pageno x limit) results (capped at Tavily's 20) and slicing.
+  // When the cap is hit, later pages legitimately come back empty.
+  const requestCount = params.maxResults * params.pageno;
+  const fetchCount = Math.min(requestCount, MAX_RESULTS_CAP_UPSTREAM);
+  const skipStart = (params.pageno - 1) * params.maxResults;
+
   const body: Record<string, unknown> = {
     query: params.query,
-    max_results: params.maxResults,
+    max_results: fetchCount,
     // Activate upstream fields the SearXNG shape already maps (favicon/thumbnail/answers).
     include_favicon: true,
     include_images: true,
@@ -909,9 +1065,14 @@ async function handleSearxngSearch(c: Context<{ Bindings: Env }>) {
   }
 
   const tavily = result.data as Record<string, unknown>;
-  const rawResults = Array.isArray(tavily.results)
+  const allResults = Array.isArray(tavily.results)
     ? (tavily.results as Array<Record<string, unknown>>)
     : [];
+  // Slice to the requested page (no-op for pageno=1 beyond the cap).
+  const rawResults =
+    allResults.length <= skipStart
+      ? []
+      : allResults.slice(skipStart, skipStart + params.maxResults);
   if (params.format === "csv") {
     return c.text(toSearxngCsv(rawResults), 200, {
       "Content-Type": "text/csv; charset=utf-8",
@@ -924,7 +1085,7 @@ async function handleSearxngSearch(c: Context<{ Bindings: Env }>) {
       "Content-Type": "application/rss+xml; charset=utf-8",
     });
   }
-  return c.json(toSearxngResponse(result.data, params.topic), 200);
+  return c.json(toSearxngResponse(result.data, params.topic, rawResults), 200);
 }
 
 // ---------------------------------------------------------------------------
@@ -942,6 +1103,15 @@ app.post("/searxng/search", async (c) => {
     return handleSearxngSearch(c);
   }
   return c.json({ error: "Request /searxng/search expects GET or form-urlencoded POST" }, 400);
+});
+
+/**
+ * /searxng/healthz — same policy as the root /healthz but namespaced under the
+ * SearXNG prefix so a SearXNG adapter pointed at /searxng can probe liveness
+ * without leaving the prefix (still token-protected like the rest of /searxng/*).
+ */
+app.get("/searxng/healthz", (c) => {
+  return c.json({ status: "ok" });
 });
 
 app.get("/searxng/config", (c) => {

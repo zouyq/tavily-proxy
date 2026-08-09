@@ -25,6 +25,9 @@ export type SearxngFormat = "json" | "csv" | "rss";
 export type SearxngQueryParams = {
   query: string;
   maxResults: number;
+  /** 1-based page number (SearXNG pageno). Tavily has no offset, so paging
+   *  is emulated by requesting more results and slicing. */
+  pageno: number;
   topic?: "general" | "news" | "finance";
   timeRange?: "day" | "week" | "month" | "year" | "d" | "w" | "m" | "y";
   country?: string;
@@ -113,6 +116,10 @@ export function parseSearxngSearch(params: URLSearchParams): SearxngQueryParams 
       ? Math.min(Math.max(1, Math.round(rawMax)), MAX_RESULTS_CAP)
       : DEFAULT_MAX_RESULTS;
 
+  const rawPageno = Number(params.get("pageno") ?? "");
+  const pageno =
+    Number.isFinite(rawPageno) && rawPageno >= 1 ? Math.floor(rawPageno) : 1;
+
   const categories = (params.get("categories") ?? "")
     .split(",")
     .map((s) => s.trim().toLowerCase())
@@ -136,7 +143,7 @@ export function parseSearxngSearch(params: URLSearchParams): SearxngQueryParams 
 
   const country = languageToCountry(params.get("language") ?? undefined);
 
-  return { query, maxResults, topic, timeRange, country, safeSearch, exactMatch, format };
+  return { query, maxResults, topic, timeRange, country, safeSearch, exactMatch, format, pageno };
 }
 
 /** Build the engines table served by GET /config (omp engine-name mapping). */
@@ -162,16 +169,20 @@ export function searxngConfigResponse(): unknown {
  */
 export function toSearxngResponse(
   tavilyData: unknown,
-  requestTopic?: "general" | "news" | "finance"
+  requestTopic?: "general" | "news" | "finance",
+  /** Caller-supplied page slice (SearXNG pageno emulation); defaults to data.results. */
+  resultsOverride?: Array<Record<string, unknown>>
 ): unknown {
   const data =
     tavilyData && typeof tavilyData === "object"
       ? (tavilyData as Record<string, unknown>)
       : {};
 
-  const rawResults = Array.isArray(data.results)
-    ? (data.results as Array<Record<string, unknown>>)
-    : [];
+  const rawResults =
+    resultsOverride ??
+    (Array.isArray(data.results)
+      ? (data.results as Array<Record<string, unknown>>)
+      : []);
 
   const results = rawResults.map((r) => {
     const url = typeof r.url === "string" ? r.url : "";

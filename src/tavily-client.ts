@@ -96,7 +96,7 @@ export async function researchAndWait(
   apiKey: string,
   params: Record<string, unknown>
 ): Promise<unknown> {
-  const INITIAL_POLL_INTERVAL = 2000;
+  const INITIAL_POLL_INTERVAL = 1000;
   const MAX_POLL_INTERVAL = 10000;
   const POLL_BACKOFF_FACTOR = 1.5;
   const MAX_PRO_MODEL_POLL_DURATION = 900_000;
@@ -119,12 +119,12 @@ export async function researchAndWait(
     params.model === "mini" ? MAX_MINI_MODEL_POLL_DURATION : MAX_PRO_MODEL_POLL_DURATION;
 
   let pollInterval = INITIAL_POLL_INTERVAL;
-  let totalElapsed = 0;
+  const startedAt = Date.now();
+  let lastStatus = "in_progress";
 
-  while (totalElapsed < maxPollDuration) {
-    await new Promise((resolve) => setTimeout(resolve, pollInterval));
-    totalElapsed += pollInterval;
-
+  while (Date.now() - startedAt < maxPollDuration) {
+    // Poll first, sleep after: a fast task resolves on the very first check
+    // instead of idling through an initial wait.
     const result = await tavilyRequestRaw(
       `/research/${encodeURIComponent(requestId)}`,
       "GET",
@@ -132,7 +132,7 @@ export async function researchAndWait(
     );
 
     if (result.status === 404) {
-      return { error: "Research task not found" };
+      return { error: "Research task not found", request_id: requestId };
     }
 
     if (result.status !== 200 && result.status !== 202) {
@@ -141,7 +141,11 @@ export async function researchAndWait(
       throw new Error(`Tavily API error ${result.status}: ${detail}`);
     }
 
-    const body = result.data as { status?: string; content?: unknown; error?: string };
+    const body = result.data as {
+      status?: string;
+      content?: unknown;
+      error?: string;
+    };
     if (body.status === "completed") {
       return { content: body.content ?? "", ...body };
     }
@@ -150,16 +154,25 @@ export async function researchAndWait(
         error:
           body.error ??
           `Research task ${body.status}. Documentation: https://docs.tavily.com/documentation/api-reference/endpoint/research`,
+        request_id: requestId,
       };
     }
 
+    // Backoff toward the cap, but never sleep past the remaining budget.
     pollInterval = Math.min(pollInterval * POLL_BACKOFF_FACTOR, MAX_POLL_INTERVAL);
+    const remaining = maxPollDuration - (Date.now() - startedAt);
+    await new Promise((resolve) =>
+      setTimeout(resolve, Math.min(pollInterval, Math.max(0, remaining)))
+    );
   }
 
   return {
     error:
       "Research task timed out. Documentation: https://docs.tavily.com/documentation/api-reference/endpoint/research",
     request_id: requestId,
+    status: "in_progress",
+    // Caller can keep polling GET /research/{id} with the same credentials.
+    poll_endpoint: `https://api.tavily.com/research/${encodeURIComponent(requestId)}`,
   };
 }
 

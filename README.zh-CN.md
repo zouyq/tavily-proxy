@@ -70,6 +70,7 @@ curl -H 'Authorization: Bearer YOUR_API_TOKEN' \
 - `GET /searxng/opensearch.xml` —— OpenSearch 描述（浏览器搜索栏集成）。
 - **鉴权与 REST 一致：每个 `/searxng/*` 端点都要求 `API_KEY`（Bearer / `x-api-key` / `?tavilyApiKey=`）。** 唯一公开端点是 `/healthz`（存活探针）。
 - **参数映射**：`limit` → `max_results`（钳制 1..20）；`time_range` → `time_range`（day/week/month/year 或 d/w/m/y）；`categories` 的 `news`/`finance` → `topic`；`language` → `country`（常见标签：en、zh、zh-TW、de、fr、ja、ko 等）；`safesearch` 1/2 → `safe_search`；`q` 内带引号短语 → `exact_match`。恒开上游参数：`include_favicon`/`include_images`/`include_answer`（填充 `favicon`、`thumbnail`/`img_src`、`answers`）。
+- **分页（`pageno`）**：Tavily 没有 `offset`，故采用模拟分页 — 请求 `pageno × limit` 条结果（上限 20）再切出目标页（`pageno` ≥ 3 时通常为空页，符合上游单次结果硬上限）。
 - **结果映射**：Tavily `results[].url/title/content/score/published_date/favicon/images` → SearXNG `results[]` 字段（`published_date`/`publishedDate` 输出 ISO 8601、`favicon`、`thumbnail`/`img_src`）；Tavily `answer` → SearXNG `answers[0]`。
 
 **omp 用法**——endpoint 指向 `/searxng` 前缀：
@@ -79,6 +80,10 @@ omp config set searxng.endpoint https://your-worker.workers.dev/searxng
 omp config set searxng.token YOUR_API_TOKEN
 omp config set providers.webSearchOrder '["searxng"]'
 ```
+
+**浏览器客户端（CORS）**：所有响应都带 `Access-Control-Allow-Origin: *`（另有 `Allow-Methods`/`Allow-Headers`，含 `Authorization`、`x-api-key`；`Expose-Headers` 含 `Mcp-Session-Id`），`OPTIONS` 预检在鉴权前直接回 `204` — 基于浏览器的 MCP/REST 客户端无需代理即可直连。
+
+**代理层限流**：`RATE_LIMIT_PER_MIN`（默认 `120`，`0` 关闭）用 D1 滑动窗口计数表（`rate_limits`，迁移 `0004`）限制每个 `API_TOKEN` 每分钟请求数；超限返回 `429` 并带 `Retry-After: 60`。用于防止客户端令牌泄露/滥用拖垮上游 Key 池。表缺失（未执行迁移）时降级放行而不是报错。
 
 
 **管理后台**：打开 `/admin`，用 `ADMIN_KEY` 登录，添加上游 `tvly-...` Key。控制台支持 **中文 / EN**，统计分析默认折叠，点击后展开。

@@ -70,6 +70,7 @@ curl -s -H 'Authorization: Bearer YOUR_API_TOKEN' \
 - `GET /searxng/opensearch.xml` — OpenSearch description (browser search-bar integration).
 - **Auth is the same `API_TOKEN` (Bearer / `x-api-key` / `?tavilyApiKey=`) and required on every `/searxng/*` endpoint.** `/healthz` is the only public liveness probe.
 - **Parameter mapping**: `limit` → `max_results` (clamped 1..20); `time_range` → `time_range` (day/week/month/year or d/w/m/y); `categories` `news`/`finance` → `topic`; `language` → `country` (common tags: en, zh, zh-TW, de, fr, ja, ko, …); `safesearch` 1/2 → `safe_search`; quoted phrases in `q` → `exact_match`. Always-on upstream flags: `include_favicon`/`include_images`/`include_answer` (populates `favicon`, `thumbnail`/`img_src`, `answers`).
+- **Pagination (`pageno`)**: Tavily has no `offset`, so paging is emulated — `pageno` × `limit` results are fetched (capped at 20) and the requested page is sliced out (`pageno` ≥ 3 usually yields an empty page, matching upstream's hard result cap).
 - **Response mapping**: Tavily `results[].url/title/content/score/published_date/favicon/images` → SearXNG `results[]` fields (`publishedDate`+`published_date` in ISO 8601, `favicon`, `thumbnail`/`img_src`); Tavily `answer` → SearXNG `answers[0]`.
 
 **omp usage** — point the endpoint at the `/searxng` prefix:
@@ -79,6 +80,10 @@ omp config set searxng.endpoint https://your-worker.workers.dev/searxng
 omp config set searxng.token YOUR_API_TOKEN
 omp config set providers.webSearchOrder '["searxng"]'
 ```
+
+**Browser clients (CORS)**: every response carries `Access-Control-Allow-Origin: *` (also `Allow-Methods`/`Allow-Headers` incl. `Authorization`, `x-api-key`; `Expose-Headers` incl. `Mcp-Session-Id`), and `OPTIONS` preflights are answered with `204` before auth — browser-based MCP/REST clients work without a proxy.
+
+**Rate limiting (proxy-side)**: `RATE_LIMIT_PER_MIN` (default `120`, `0` disables) caps requests per `API_TOKEN` per minute using a D1 sliding-window counter (table `rate_limits`, migration `0004`); excess gets `429` with `Retry-After: 60`. This protects the upstream key pool from a leaked/abused client token. The limit bypasses if the table is missing (migration not applied) rather than erroring.
 
 
 **Admin**: open `/admin`, sign in with `ADMIN_KEY`, add upstream `tvly-...` keys. The console supports **EN / 中文** and collapses Analytics until you expand it.
