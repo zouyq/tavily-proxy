@@ -906,12 +906,20 @@ export async function recordNetworkFailure(
   const failures = (row.consecutive_network_failures || 0) + 1;
   const deprecate = failures >= config.maxNetworkFailures;
 
+  // Exponential backoff: 2s, 4s, 8s, ... capped. This makes a failing key
+  // self-cooling even when every key has failures (preferReliable then has
+  // no "clean" pool): instead of hammering the same keys on every request,
+  // each failure pushes the key out of the candidate window for 2^n seconds.
+  const backoffSecs = Math.min(60, Math.pow(2, failures));
+  const cooldownUntil = now + backoffSecs;
+
   await db
     .prepare(
       `UPDATE keys SET
         consecutive_network_failures = ?,
         last_error = ?,
         last_error_type = ?,
+        cooldown_until = MAX(cooldown_until, ?),
         status = CASE WHEN ? THEN 'deprecated' ELSE status END,
         status_changed_at = CASE WHEN ? THEN ? ELSE status_changed_at END,
         deprecated_at = CASE WHEN ? THEN ? ELSE deprecated_at END
@@ -921,6 +929,7 @@ export async function recordNetworkFailure(
       failures,
       message.slice(0, 300),
       errorType,
+      cooldownUntil,
       deprecate ? 1 : 0,
       deprecate ? 1 : 0,
       now,
@@ -969,6 +978,7 @@ export async function recordSuccess(
         credit_remaining = ?,
         search_usage = ?, extract_usage = ?, crawl_usage = ?, map_usage = ?, research_usage = ?,
         consecutive_network_failures = 0,
+        cooldown_until = 0,
         last_error = '',
         last_error_type = 'none',
         status = CASE WHEN ? THEN 'exhausted' ELSE status END,
