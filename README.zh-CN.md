@@ -32,6 +32,8 @@ npx wrangler secret put ADMIN_KEY
 
 **MCP**
 
+`/mcp` 端点走官方 **Streamable HTTP** 传输（MCP 2025-03-26 规范）：`POST` 承载 JSON-RPC（根据 `Accept` 返回单条 JSON 或 SSE 流），`GET` 建立可选的通知专用 SSE 流，`DELETE` 关闭会话。端点为无状态模式——无需 `Mcp-Session-Id` 握手，每个请求都以 `API_TOKEN` 鉴权。任何支持远程 Streamable HTTP 的 MCP 客户端均可直接接入：
+
 ```json
 {
   "mcpServers": {
@@ -54,6 +56,30 @@ curl -X POST 'https://your-worker.workers.dev/search' \
   -H 'Content-Type: application/json' \
   -d '{"query":"latest AI news","max_results":5}'
 ```
+
+**SearXNG JSON**（兼容 [omp](https://github.com/oh-my-openai/omp) 等支持 SearXNG `format=json` 协议的客户端）。所有 SearXNG 协议端点都在 **`/searxng` 前缀**下，与 Tavily REST 路径互不冲突——后续其他协议适配器也各自使用自己的前缀。
+
+```bash
+curl -H 'Authorization: Bearer YOUR_API_TOKEN' \
+  'https://your-worker.workers.dev/searxng/search?format=json&q=latest+AI+news&time_range=week'
+```
+
+- `GET|POST /searxng/search?format=json|csv|rss&q=...` —— 把 SearXNG 请求翻译成 Tavily `search` 调用（走同一个 Key 池与额度记账），再按官方格式渲染（JSON / CSV / RSS 2.0）。POST 支持 `application/x-www-form-urlencoded`；JSON POST 走无前缀的 `/search`，仍是 Tavily 路径。
+- `GET /searxng/config` —— 引擎表（`tavily`）+ `categories`/`plugins`，供引擎发现。
+- `GET /searxng/autocompleter?q=` —— 官方 `[query, [suggestions]]` 结构（建议恒空，Tavily 无建议 API）。
+- `GET /searxng/opensearch.xml` —— OpenSearch 描述（浏览器搜索栏集成）。
+- **鉴权与 REST 一致：每个 `/searxng/*` 端点都要求 `API_KEY`（Bearer / `x-api-key` / `?tavilyApiKey=`）。** 唯一公开端点是 `/healthz`（存活探针）。
+- **参数映射**：`limit` → `max_results`（钳制 1..20）；`time_range` → `time_range`（day/week/month/year 或 d/w/m/y）；`categories` 的 `news`/`finance` → `topic`；`language` → `country`（常见标签：en、zh、zh-TW、de、fr、ja、ko 等）；`safesearch` 1/2 → `safe_search`；`q` 内带引号短语 → `exact_match`。恒开上游参数：`include_favicon`/`include_images`/`include_answer`（填充 `favicon`、`thumbnail`/`img_src`、`answers`）。
+- **结果映射**：Tavily `results[].url/title/content/score/published_date/favicon/images` → SearXNG `results[]` 字段（`published_date`/`publishedDate` 输出 ISO 8601、`favicon`、`thumbnail`/`img_src`）；Tavily `answer` → SearXNG `answers[0]`。
+
+**omp 用法**——endpoint 指向 `/searxng` 前缀：
+
+```bash
+omp config set searxng.endpoint https://your-worker.workers.dev/searxng
+omp config set searxng.token YOUR_API_TOKEN
+omp config set providers.webSearchOrder '["searxng"]'
+```
+
 
 **管理后台**：打开 `/admin`，用 `ADMIN_KEY` 登录，添加上游 `tvly-...` Key。控制台支持 **中文 / EN**，统计分析默认折叠，点击后展开。
 
@@ -141,4 +167,4 @@ Workers 用 `fetch()` 访问 Tavily 时，流量走 **Cloudflare 共享出口 IP
 |------|------|
 | 公开 | `GET /`、`GET /admin` |
 | `ADMIN_KEY` | `/api/keys*`、`/api/settings` |
-| `API_TOKEN` | `POST /mcp`、`POST /search\|extract\|crawl\|map\|research`、`GET /research/:id`、`GET /usage` |
+| `API_TOKEN` | `POST /mcp`、`POST /search\|extract\|crawl\|map\|research`、`GET /search`（SearXNG JSON）、`GET /config`、`GET /research/:id`、`GET /usage` |

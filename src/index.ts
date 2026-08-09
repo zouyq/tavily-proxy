@@ -1,8 +1,7 @@
 import { Hono } from "hono";
 import type { Context } from "hono";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
-import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
-import { toFetchResponse, toReqRes } from "fetch-to-node";
+import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
 import { z } from "zod";
 import * as tavilyClient from "./tavily-client.js";
 import {
@@ -39,6 +38,13 @@ import {
   type KeyCallMeta,
 } from "./key-pool.js";
 import { ADMIN_HTML } from "./admin-ui.js";
+import {
+  parseSearxngSearch,
+  searxngConfigResponse,
+  toSearxngResponse,
+  toSearxngCsv,
+  toSearxngRss,
+} from "./searxng.js";
 
 type Env = {
   DB: D1Database;
@@ -208,7 +214,9 @@ const app = new Hono<{ Bindings: Env }>();
 // ---------------------------------------------------------------------------
 app.use("*", async (c, next) => {
   const path = c.req.path;
-  const isPublicPage = c.req.method === "GET" && (path === "/" || path === "/admin");
+  const isPublicPage =
+    c.req.method === "GET" &&
+    (path === "/" || path === "/admin" || path === "/healthz");
   if (isPublicPage) {
     return next();
   }
@@ -521,8 +529,12 @@ function createMcpServer(
         .optional()
         .describe("Only return results containing the exact phrase(s) in quotes in your query"),
     },
-    async (params) =>
-      withKeyFallback(db, "tavily_search", (apiKey) => tavilyClient.search(apiKey, params), clientMeta)
+    async (params) => {
+      // Official tavily-mcp behavior: country only applies to general topic.
+      // Force it so a country+news combo cannot 400 upstream.
+      const safe = params.country ? { ...params, topic: "general" } : params;
+      return withKeyFallback(db, "tavily_search", (apiKey) => tavilyClient.search(apiKey, safe), clientMeta);
+    }
   );
 
   server.tool(
@@ -726,46 +738,31 @@ function createMcpServer(
 // ---------------------------------------------------------------------------
 // MCP endpoint — POST /mcp  (also /mcp/ for drop-in URL swap)
 // ---------------------------------------------------------------------------
+// MCP endpoint — Streamable HTTP over POST/GET/DELETE on /mcp (and /mcp/).
+// POST  = JSON-RPC request/response (single JSON or SSE stream, per Accept).
+// GET   = optional standalone SSE stream for server-initiated notifications.
+// DELETE = close the session (stateless here: returns 200, nothing to tear down).
+// The SDK transport handles all three; unsupported methods get a 405.
+// ---------------------------------------------------------------------------
 async function handleMcp(c: Context<{ Bindings: Env }>) {
-  const { req, res } = toReqRes(c.req.raw);
   const server = createMcpServer(c.env.DB, extractClientMeta(c.req.raw));
+  // Web-standard transport: handles POST (JSON-RPC), GET (standalone SSE stream
+  // for server notifications) and DELETE (session close) natively on Workers.
+  const transport = new WebStandardStreamableHTTPServerTransport({
+    sessionIdGenerator: undefined, // stateless: no session ids, per-request transports
+  });
 
   try {
-    const transport = new StreamableHTTPServerTransport({
-      sessionIdGenerator: undefined,
-    });
-
     await server.connect(transport);
-    await transport.handleRequest(req, res, await c.req.json());
-
-    res.on("close", () => {
-      transport.close();
-      server.close();
-    });
-
-    return toFetchResponse(res);
+    return await transport.handleRequest(c.req.raw);
   } catch (error) {
     console.error("MCP error:", error);
     return c.json({ error: "Internal MCP server error" }, 500);
   }
 }
 
-app.post("/mcp", handleMcp);
-app.post("/mcp/", handleMcp);
-
-app.get("/mcp", async (c) => {
-  return c.json({ error: "Method not allowed. MCP requires POST." }, 405);
-});
-app.get("/mcp/", async (c) => {
-  return c.json({ error: "Method not allowed. MCP requires POST." }, 405);
-});
-
-app.delete("/mcp", async (c) => {
-  return c.json({ error: "Method not allowed." }, 405);
-});
-app.delete("/mcp/", async (c) => {
-  return c.json({ error: "Method not allowed." }, 405);
-});
+app.all("/mcp", handleMcp);
+app.all("/mcp/", handleMcp);
 
 // ---------------------------------------------------------------------------
 // REST API proxy — drop-in for https://api.tavily.com/{search,extract,...}
@@ -796,6 +793,18 @@ async function handleRestPost(c: Context<{ Bindings: Env }>, endpoint: string) {
 }
 
 app.post("/search", (c) => handleRestPost(c, "/search"));
+// Tavily's REST /search is POST-only; GET on it is not an endpoint. The
+// explicit 405 (instead of Hono's bare 404) tells clients the route exists
+// and points SearXNG-protocol callers at the /searxng prefix.
+app.get("/search", (c) =>
+  c.json(
+    {
+      error:
+        "Method not allowed. Tavily /search is POST-only; for the SearXNG protocol use /searxng/search.",
+    },
+    405
+  )
+);
 app.post("/extract", (c) => handleRestPost(c, "/extract"));
 app.post("/crawl", (c) => handleRestPost(c, "/crawl"));
 app.post("/map", (c) => handleRestPost(c, "/map"));
@@ -839,6 +848,132 @@ app.get("/usage", async (c) => {
     },
   });
 });
+
+// ---------------------------------------------------------------------------
+// SearXNG JSON API — lets omp's web_search hit this proxy via SearXNG protocol.
+// Auth is the same API_TOKEN as the REST proxy (Bearer / x-api-key / tavilyApiKey).
+// Upstream calls reuse the key pool with the same quota bookkeeping.
+// ---------------------------------------------------------------------------
+async function handleSearxngSearch(c: Context<{ Bindings: Env }>) {
+  // Merge query string + (optional) form-urlencoded body, as SearXNG clients
+  // may POST q/format/categories via application/x-www-form-urlencoded.
+  const combined = new URLSearchParams();
+  try {
+    const url = new URL(c.req.url);
+    for (const [k, v] of url.searchParams) combined.set(k, v);
+  } catch {
+    return c.json({ error: "Bad request" }, 400);
+  }
+
+  const contentType = c.req.header("content-type") ?? "";
+  if (c.req.method === "POST" && contentType.includes("x-www-form-urlencoded")) {
+    try {
+      const form = await c.req.parseBody();
+      for (const [k, v] of Object.entries(form)) {
+        if (typeof v === "string") combined.set(k, v);
+      }
+    } catch {
+      // Ignore unparsable body; query params still apply.
+    }
+  }
+
+  const params = parseSearxngSearch(combined);
+  if (!params) {
+    return c.json({ error: "Missing 'q' or 'format=json' parameter" }, 400);
+  }
+
+  const body: Record<string, unknown> = {
+    query: params.query,
+    max_results: params.maxResults,
+    // Activate upstream fields the SearXNG shape already maps (favicon/thumbnail/answers).
+    include_favicon: true,
+    include_images: true,
+    include_answer: "basic",
+  };
+  if (params.topic) body.topic = params.topic;
+  if (params.timeRange) body.time_range = params.timeRange;
+  if (params.country && params.topic !== "news") body.country = params.country;
+  if (params.safeSearch) body.safe_search = true;
+  if (params.exactMatch) body.exact_match = true;
+
+  const result = await restWithKeyFallback(
+    c.env.DB,
+    "/search",
+    "POST",
+    body,
+    null,
+    extractClientMeta(c.req.raw)
+  );
+  if (!result.ok) {
+    return c.json(result.data, result.status as 503);
+  }
+
+  const tavily = result.data as Record<string, unknown>;
+  const rawResults = Array.isArray(tavily.results)
+    ? (tavily.results as Array<Record<string, unknown>>)
+    : [];
+  if (params.format === "csv") {
+    return c.text(toSearxngCsv(rawResults), 200, {
+      "Content-Type": "text/csv; charset=utf-8",
+    });
+  }
+  if (params.format === "rss") {
+    const base = new URL(c.req.url).origin;
+    const query = String(tavily.query ?? params.query);
+    return c.text(toSearxngRss(query, rawResults, base), 200, {
+      "Content-Type": "application/rss+xml; charset=utf-8",
+    });
+  }
+  return c.json(toSearxngResponse(result.data, params.topic), 200);
+}
+
+// ---------------------------------------------------------------------------
+// SearXNG protocol endpoints live under /searxng/*, so the Tavily REST paths
+// never collide: /search stays the Tavily API. omp and other SearXNG clients
+// set `searxng.endpoint` to the host + "/searxng" and the adapter appends
+// /search?format=json (or /config) — everything here needs API_TOKEN.
+// ---------------------------------------------------------------------------
+app.get("/searxng/search", handleSearxngSearch);
+app.post("/searxng/search", async (c) => {
+  // SearXNG clients POST form-urlencoded parameters; JSON POSTs to /search
+  // stay Tavily, so there is no ambiguity.
+  const contentType = c.req.header("content-type") ?? "";
+  if (contentType.includes("x-www-form-urlencoded")) {
+    return handleSearxngSearch(c);
+  }
+  return c.json({ error: "Request /searxng/search expects GET or form-urlencoded POST" }, 400);
+});
+
+app.get("/searxng/config", (c) => {
+  return c.json(searxngConfigResponse());
+});
+
+/**
+ * Autocompleter (official SearXNG endpoint). Tavily has no suggest API,
+ * so we always return an empty suggestions list — clients degrade to plain
+ * search instead of getting a broken payload.
+ * Official shape: [query, [suggestions]].
+ */
+app.get("/searxng/autocompleter", (c) => {
+  const q = c.req.query("q") ?? "";
+  return c.json([q, []]);
+});
+
+/** OpenSearch description (bridges browser search-bar integration). */
+app.get("/searxng/opensearch.xml", (c) => {
+  const base = new URL(c.req.url).origin;
+  const xml = `<?xml version="1.0" encoding="UTF-8"?>
+<OpenSearchDescription xmlns="http://a9.com/-/spec/opensearch/1.1/">
+  <ShortName>tavily-proxy</ShortName>
+  <Description>SearXNG-compatible search proxied through Tavily.</Description>
+  <Url type="text/html" template="${base}/searxng/search?q={searchTerms}" />
+  <Url type="application/x-suggestions+json" template="${base}/searxng/autocompleter?q={searchTerms}" />
+</OpenSearchDescription>`;
+  return c.text(xml, 200, { "Content-Type": "application/opensearchdescription+xml" });
+});
+
+/** Liveness probe (public;不是 SearXNG 协议端点, 无 token)。 */
+app.get("/healthz", (c) => c.text("OK", 200));
 
 // ---------------------------------------------------------------------------
 // HTTP API: Key Management

@@ -32,6 +32,8 @@ npx wrangler secret put ADMIN_KEY
 
 **MCP**
 
+The `/mcp` endpoint speaks the official **Streamable HTTP** transport (MCP 2025-03-26): `POST` carries JSON-RPC (single JSON or SSE response per `Accept`), `GET` opens the optional standalone SSE stream for server notifications, `DELETE` closes the session. The endpoint is stateless — no `Mcp-Session-Id` handshake required, every request authenticates with `API_TOKEN`. Any MCP client that supports remote Streamable HTTP works:
+
 ```json
 {
   "mcpServers": {
@@ -54,6 +56,30 @@ curl -X POST 'https://your-worker.workers.dev/search' \
   -H 'Content-Type: application/json' \
   -d '{"query":"latest AI news","max_results":5}'
 ```
+
+**SearXNG JSON** (compatible with [omp](https://github.com/oh-my-pi)/other tools that speak the SearXNG `format=json` protocol). All SearXNG protocol endpoints live under the **`/searxng` prefix** so they never collide with the Tavily REST paths — future protocol adapters get their own prefix too.
+
+```bash
+curl -s -H 'Authorization: Bearer YOUR_API_TOKEN' \
+  'https://your-worker.workers.dev/searxng/search?format=json&q=latest+AI+news&time_range=week'
+```
+
+- `GET|POST /searxng/search?format=json|csv|rss&q=...` — translates a SearXNG request into a Tavily `search` call (key pool + quota bookkeeping reused), then renders results in the official SearXNG shapes (JSON / CSV / RSS 2.0). POST accepts `application/x-www-form-urlencoded`; a JSON POST to the un-prefixed `/search` stays Tavily.
+- `GET /searxng/config` — engine table (`tavily`) + `categories`/`plugins` for SearXNG engine discovery.
+- `GET /searxng/autocompleter?q=` — official `[query, [suggestions]]` shape (empty suggestions: Tavily has no suggest API).
+- `GET /searxng/opensearch.xml` — OpenSearch description (browser search-bar integration).
+- **Auth is the same `API_TOKEN` (Bearer / `x-api-key` / `?tavilyApiKey=`) and required on every `/searxng/*` endpoint.** `/healthz` is the only public liveness probe.
+- **Parameter mapping**: `limit` → `max_results` (clamped 1..20); `time_range` → `time_range` (day/week/month/year or d/w/m/y); `categories` `news`/`finance` → `topic`; `language` → `country` (common tags: en, zh, zh-TW, de, fr, ja, ko, …); `safesearch` 1/2 → `safe_search`; quoted phrases in `q` → `exact_match`. Always-on upstream flags: `include_favicon`/`include_images`/`include_answer` (populates `favicon`, `thumbnail`/`img_src`, `answers`).
+- **Response mapping**: Tavily `results[].url/title/content/score/published_date/favicon/images` → SearXNG `results[]` fields (`publishedDate`+`published_date` in ISO 8601, `favicon`, `thumbnail`/`img_src`); Tavily `answer` → SearXNG `answers[0]`.
+
+**omp usage** — point the endpoint at the `/searxng` prefix:
+
+```
+omp config set searxng.endpoint https://your-worker.workers.dev/searxng
+omp config set searxng.token YOUR_API_TOKEN
+omp config set providers.webSearchOrder '["searxng"]'
+```
+
 
 **Admin**: open `/admin`, sign in with `ADMIN_KEY`, add upstream `tvly-...` keys. The console supports **EN / 中文** and collapses Analytics until you expand it.
 
@@ -141,4 +167,4 @@ If an upstream blocks Cloudflare shared IPs, options outside Workers:
 |------|--------|
 | Public | `GET /`, `GET /admin` |
 | `ADMIN_KEY` | `/api/keys*`, `/api/settings` |
-| `API_TOKEN` | `POST /mcp`, `POST /search\|extract\|crawl\|map\|research`, `GET /research/:id`, `GET /usage` |
+| `API_TOKEN` | `POST /mcp`, `POST /search\|extract\|crawl\|map\|research`, `GET /search` (SearXNG JSON), `GET /config`, `GET /research/:id`, `GET /usage` |
