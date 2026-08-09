@@ -379,7 +379,7 @@ const HTML = `<!doctype html>
           <h2 style="font-size:15px;margin:0 0 4px" data-i18n="failure_costs">Failure &amp; costs</h2>
           <div class="meta" data-i18n="failure_costs_desc">Network/auth failures are counted separately from quota exhaustion. Deprecated keys are probed hourly; exhausted keys are probed near monthly reset (UTC 1st).</div>
           <div class="field-grid">
-            <div class="field"><label data-i18n="rate_limit">Rate limit / min (0 = off, blank = default)</label><input id="rateLimitPerMin" type="number" min="0" placeholder="120" /></div>
+            <div class="field"><label data-i18n="rate_limit">Rate limit / min</label><input id="rateLimitPerMin" type="number" min="0" placeholder="120" /><div class="meta" id="rateLimitHint" style="margin-top:2px"></div></div>
             <div class="field"><label data-i18n="max_failures">Max network failures</label><input id="maxFailures" type="number" min="1" max="100" /></div>
             <div class="field"><label data-i18n="quota_lead">Quota probe lead (sec)</label><input id="quotaLead" type="number" min="0" /></div>
             <div class="field"><label data-i18n="cost_search">Cost search</label><input id="costSearch" type="number" min="0" /></div>
@@ -448,7 +448,10 @@ var I18N = {
     cost_map: "Cost map",
     cost_research: "Cost research",
     reset_counters: "Reset request counters",
-    rate_limit: "Rate limit / min (req, 0 = off, blank = default)",
+    rate_limit: "Rate limit / min (0 = off, blank = default)",
+    rl_hint_default: "Effective: default 120/min (blank uses it; env RATE_LIMIT_PER_MIN overrides)",
+    rl_hint_off: "Unlimited (0 \u2014 rate limiting off)",
+    rl_hint_value: "Effective: {n} req/min",
     add_keys: "Add keys",
     add_keys_desc: "One per line, comma/semicolon, or JSON array [\\"tvly-...\\",\\"tvly-...\\"].",
     key_placeholder: "tvly-...\\ntvly-...",
@@ -570,6 +573,9 @@ var I18N = {
     cost_research: "research 成本",
     reset_counters: "重置请求计数",
     rate_limit: "速率上限 / 分钟(0 = 关闭,留空 = 默认)",
+    rl_hint_default: "当前生效:默认 120/分钟(留空即用它;env RATE_LIMIT_PER_MIN 可覆盖)",
+    rl_hint_off: "无限制(0 \u2014 已关闭限流)",
+    rl_hint_value: "当前生效:{n} 次/分钟",
     add_keys: "添加 Key",
     add_keys_desc: "每行一个，或用逗号/分号分隔，或 JSON 数组 [\\"tvly-...\\",\\"tvly-...\\"]。",
     key_placeholder: "tvly-...\\ntvly-...",
@@ -1347,6 +1353,7 @@ function applySettings(settings, presets) {
   }
   // rateLimitPerMin: null -> fall back to env/default (empty input); 0 -> disabled.
   setInputValue("rateLimitPerMin", settings.rateLimitPerMin != null ? settings.rateLimitPerMin : "");
+  renderRateLimitHint(settings.rateLimitPerMin);
   setInputValue("maxFailures", settings.maxNetworkFailures != null ? settings.maxNetworkFailures : 5);
   setInputValue("quotaLead", settings.quotaProbeLeadSecs != null ? settings.quotaProbeLeadSecs : 3600);
   setInputValue("costSearch", settings.costSearch != null ? settings.costSearch : 1);
@@ -1356,6 +1363,14 @@ function applySettings(settings, presets) {
   setInputValue("costResearch", settings.costResearch != null ? settings.costResearch : 15);
   renderStrategies();
   renderSyncIntervalChips();
+}
+
+function renderRateLimitHint(rl) {
+  var hint = document.getElementById("rateLimitHint");
+  if (!hint) return;
+  if (rl === 0) hint.textContent = t("rl_hint_off");
+  else if (rl === null || rl === undefined) hint.textContent = t("rl_hint_default");
+  else hint.textContent = t("rl_hint_value", { n: rl });
 }
 
 function settingsPayload(extra) {
