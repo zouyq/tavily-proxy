@@ -1350,9 +1350,12 @@ app.get("/", (c) => {
 });
 
 async function scheduled(controller: ScheduledController, env: Env): Promise<void> {
-  // Single hourly cron: run due jobs, skip the rest.
-  const scheduledAt = new Date(controller.scheduledTime);
-  const utcHour = scheduledAt.getUTCHours();
+  // Single hourly cron runs every due job:
+  //   - deprecated probe  : every hour (revive check)
+  //   - exhausted probe   : every hour (keys within quotaProbeLeadSecs of reset)
+  //   - usage sync        : every hour; syncAllUsage internally skips keys whose
+  //                         credit_synced_at is newer than usageSyncIntervalSecs,
+  //                         so the admin-settable interval IS the real cadence.
   try {
     const deprecated = await probeDeprecatedKeys(env.DB);
     console.log(
@@ -1365,14 +1368,10 @@ async function scheduled(controller: ScheduledController, env: Env): Promise<voi
       `[scheduled] exhausted probe: probed=${exhausted.probed} revived=${exhausted.revived} skipped=${exhausted.skipped}`
     );
 
-    if (utcHour === 0) {
-      const result = await syncAllUsage(env.DB, { force: false });
-      console.log(
-        `[scheduled] usage sync done: synced=${result.synced} skipped=${result.skipped}`
-      );
-    } else {
-      console.log(`[scheduled] usage sync skipped (utcHour=${utcHour}, only at 00:00 UTC)`);
-    }
+    const result = await syncAllUsage(env.DB, { force: false });
+    console.log(
+      `[scheduled] usage sync: synced=${result.synced} skipped=${result.skipped}`
+    );
   } catch (err) {
     console.error("[scheduled] failed:", err);
   }

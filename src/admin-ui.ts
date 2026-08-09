@@ -379,7 +379,7 @@ const HTML = `<!doctype html>
           <h2 style="font-size:15px;margin:0 0 4px" data-i18n="failure_costs">Failure &amp; costs</h2>
           <div class="meta" data-i18n="failure_costs_desc">Network/auth failures are counted separately from quota exhaustion. Deprecated keys are probed hourly; exhausted keys are probed near monthly reset (UTC 1st).</div>
           <div class="field-grid">
-            <div class="field"><label data-i18n="rate_limit">Rate limit / min (0 = off, blank = default)</label><input id="rateLimitPerMin" type="number" min="0" placeholder="default" /></div>
+            <div class="field"><label data-i18n="rate_limit">Rate limit / min (0 = off, blank = default)</label><input id="rateLimitPerMin" type="number" min="0" placeholder="120" /></div>
             <div class="field"><label data-i18n="max_failures">Max network failures</label><input id="maxFailures" type="number" min="1" max="100" /></div>
             <div class="field"><label data-i18n="quota_lead">Quota probe lead (sec)</label><input id="quotaLead" type="number" min="0" /></div>
             <div class="field"><label data-i18n="cost_search">Cost search</label><input id="costSearch" type="number" min="0" /></div>
