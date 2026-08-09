@@ -56,6 +56,8 @@ export interface PoolConfig {
   costCrawl: number;
   costMap: number;
   costResearch: number;
+  /** Requests per token per minute (0 = disabled; null = fall back to env). */
+  rateLimitPerMin: number | null;
 }
 
 export type SyncUsageOptions = {
@@ -173,6 +175,7 @@ type SettingsRow = {
   cost_crawl: number;
   cost_map: number;
   cost_research: number;
+  rate_limit_per_min: number | null;
 };
 
 const USAGE_BASE = "https://api.tavily.com/usage";
@@ -218,6 +221,7 @@ export function defaultPoolConfig(): PoolConfig {
     costCrawl: 1,
     costMap: 1,
     costResearch: 15,
+    rateLimitPerMin: null,
   };
 }
 
@@ -304,7 +308,19 @@ function settingsFromRow(row: SettingsRow | null): PoolConfig {
     costCrawl: clampPositiveInt(row.cost_crawl, 1, 0, 10000),
     costMap: clampPositiveInt(row.cost_map, 1, 0, 10000),
     costResearch: clampPositiveInt(row.cost_research, 15, 0, 10000),
+    rateLimitPerMin: normalizeRateLimitSetting(row.rate_limit_per_min),
   };
+}
+
+/**
+ * Admin-stored rate limit: null -> env/global default; 0 -> disabled;
+ * positive -> explicit ceiling (capped at 10k req/min to avoid nonsense).
+ */
+function normalizeRateLimitSetting(raw: number | null): number | null {
+  if (raw === null || raw === undefined) return null;
+  const n = Number(raw);
+  if (!Number.isFinite(n)) return null;
+  return Math.min(10000, Math.max(0, Math.floor(n)));
 }
 
 export async function getPoolConfig(db: D1Database): Promise<PoolConfig> {
@@ -363,6 +379,10 @@ export async function setPoolConfig(
       patch.costResearch !== undefined
         ? clampPositiveInt(patch.costResearch, current.costResearch, 0, 10000)
         : current.costResearch,
+    rateLimitPerMin:
+      patch.rateLimitPerMin !== undefined
+        ? normalizeRateLimitSetting(patch.rateLimitPerMin)
+        : current.rateLimitPerMin,
   };
 
   await db
@@ -371,7 +391,8 @@ export async function setPoolConfig(
         strategy = ?, rr_index = ?, usage_sync_interval_secs = ?,
         last_sync_started_at = ?, sync_lock_until = ?,
         max_network_failures = ?, quota_probe_lead_secs = ?,
-        cost_search = ?, cost_extract = ?, cost_crawl = ?, cost_map = ?, cost_research = ?
+        cost_search = ?, cost_extract = ?, cost_crawl = ?, cost_map = ?, cost_research = ?,
+        rate_limit_per_min = ?
       WHERE id = 1`
     )
     .bind(
@@ -386,7 +407,8 @@ export async function setPoolConfig(
       next.costExtract,
       next.costCrawl,
       next.costMap,
-      next.costResearch
+      next.costResearch,
+      next.rateLimitPerMin
     )
     .run();
 

@@ -215,8 +215,27 @@ async function timingSafeSecretEqual(a: string, b: string): Promise<boolean> {
 /** Per-token-per-minute ceiling from env. */
 function rateLimitPerMin(env: Env): number {
   const raw = Number(env.RATE_LIMIT_PER_MIN ?? "");
-  if (Number.isFinite(raw) && raw >= 0) return Math.floor(raw);
+  if (env.RATE_LIMIT_PER_MIN !== undefined && env.RATE_LIMIT_PER_MIN !== null) {
+    if (!Number.isFinite(raw) || raw < 0) return DEFAULT_RATE_LIMIT_PER_MIN;
+    return Math.floor(raw);
+  }
   return DEFAULT_RATE_LIMIT_PER_MIN;
+}
+
+/**
+ * Effective per-token ceiling: admin setting wins (0 = disabled),
+ * otherwise env RATE_LIMIT_PER_MIN, otherwise the global default.
+ */
+async function effectiveRateLimitPerMin(db: D1Database, env: Env): Promise<number> {
+  try {
+    const config = await getPoolConfig(db);
+    if (config.rateLimitPerMin !== null && config.rateLimitPerMin !== undefined) {
+      return config.rateLimitPerMin;
+    }
+  } catch {
+    // settings table read failed; fall through to env/default.
+  }
+  return rateLimitPerMin(env);
 }
 
 /**
@@ -391,7 +410,7 @@ app.use("*", async (c, next) => {
   }
 
   // Proxy-side rate limit (protects the upstream key pool from a leaky token).
-  const limited = await enforceRateLimit(c.env.DB, token, rateLimitPerMin(c.env));
+  const limited = await enforceRateLimit(c.env.DB, token, await effectiveRateLimitPerMin(c.env.DB, c.env));
   if (limited) {
     return limited;
   }
@@ -1292,6 +1311,7 @@ app.put("/api/settings", async (c) => {
       costCrawl: body.costCrawl,
       costMap: body.costMap,
       costResearch: body.costResearch,
+      rateLimitPerMin: body.rateLimitPerMin,
     });
     if (body.resetCounters) {
       await resetRequestCounts(c.env.DB);

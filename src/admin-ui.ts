@@ -379,6 +379,7 @@ const HTML = `<!doctype html>
           <h2 style="font-size:15px;margin:0 0 4px" data-i18n="failure_costs">Failure &amp; costs</h2>
           <div class="meta" data-i18n="failure_costs_desc">Network/auth failures are counted separately from quota exhaustion. Deprecated keys are probed hourly; exhausted keys are probed near monthly reset (UTC 1st).</div>
           <div class="field-grid">
+            <div class="field"><label data-i18n="rate_limit">Rate limit / min (0 = off, blank = default)</label><input id="rateLimitPerMin" type="number" min="0" placeholder="default" /></div>
             <div class="field"><label data-i18n="max_failures">Max network failures</label><input id="maxFailures" type="number" min="1" max="100" /></div>
             <div class="field"><label data-i18n="quota_lead">Quota probe lead (sec)</label><input id="quotaLead" type="number" min="0" /></div>
             <div class="field"><label data-i18n="cost_search">Cost search</label><input id="costSearch" type="number" min="0" /></div>
@@ -447,6 +448,7 @@ var I18N = {
     cost_map: "Cost map",
     cost_research: "Cost research",
     reset_counters: "Reset request counters",
+    rate_limit: "Rate limit / min (req, 0 = off, blank = default)",
     add_keys: "Add keys",
     add_keys_desc: "One per line, comma/semicolon, or JSON array [\\"tvly-...\\",\\"tvly-...\\"].",
     key_placeholder: "tvly-...\\ntvly-...",
@@ -567,6 +569,7 @@ var I18N = {
     cost_map: "map 成本",
     cost_research: "research 成本",
     reset_counters: "重置请求计数",
+    rate_limit: "速率上限 / 分钟(0 = 关闭,留空 = 默认)",
     add_keys: "添加 Key",
     add_keys_desc: "每行一个，或用逗号/分号分隔，或 JSON 数组 [\\"tvly-...\\",\\"tvly-...\\"]。",
     key_placeholder: "tvly-...\\ntvly-...",
@@ -1342,6 +1345,8 @@ function applySettings(settings, presets) {
       syncIntervalPresets = syncIntervalPresets.concat([selectedSyncInterval]).sort(function (a, b) { return a - b; });
     }
   }
+  // rateLimitPerMin: null -> fall back to env/default (empty input); 0 -> disabled.
+  setInputValue("rateLimitPerMin", settings.rateLimitPerMin != null ? settings.rateLimitPerMin : "");
   setInputValue("maxFailures", settings.maxNetworkFailures != null ? settings.maxNetworkFailures : 5);
   setInputValue("quotaLead", settings.quotaProbeLeadSecs != null ? settings.quotaProbeLeadSecs : 3600);
   setInputValue("costSearch", settings.costSearch != null ? settings.costSearch : 1);
@@ -1354,9 +1359,12 @@ function applySettings(settings, presets) {
 }
 
 function settingsPayload(extra) {
+  var rlRaw = document.getElementById("rateLimitPerMin").value;
+  var rateLimitPerMin = rlRaw === "" ? null : Number(rlRaw);
   var body = {
     strategy: selectedStrategy,
     usageSyncIntervalSecs: selectedSyncInterval,
+    rateLimitPerMin: rateLimitPerMin,
     maxNetworkFailures: numInput("maxFailures", 5),
     quotaProbeLeadSecs: numInput("quotaLead", 3600),
     costSearch: numInput("costSearch", 1),
