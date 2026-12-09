@@ -32,7 +32,7 @@ npx wrangler secret put ADMIN_KEY
 
 **MCP**
 
-`/mcp` 端点走官方 **Streamable HTTP** 传输（MCP 2025-03-26 规范）：`POST` 承载 JSON-RPC（根据 `Accept` 返回单条 JSON 或 SSE 流），`GET` 建立可选的通知专用 SSE 流，`DELETE` 关闭会话。端点为无状态模式——无需 `Mcp-Session-Id` 握手，每个请求都以 `API_TOKEN` 鉴权。任何支持远程 Streamable HTTP 的 MCP 客户端均可直接接入：
+`/mcp` 端点走官方 **Streamable HTTP** 传输（MCP 2025-03-26）。`POST` 承载 JSON-RPC，并且始终返回单条 JSON（处理函数返回前响应已结束，不留 SSE）。`GET` **不会**打开独立 SSE 流——规范允许服务器直接返回 **405 Method Not Allowed**。本代理在鉴权和 D1 之前立刻返回 405，客户端会停止重试，而不是挂住一条空流。`DELETE` 关闭会话（这里无状态：直接 `200`）。无需 `Mcp-Session-Id` 握手。任何支持远程 Streamable HTTP 的 MCP 客户端均可直接接入：
 
 ```json
 {
@@ -83,7 +83,9 @@ omp config set providers.webSearchOrder '["searxng"]'
 
 **浏览器客户端（CORS）**：所有响应都带 `Access-Control-Allow-Origin: *`（另有 `Allow-Methods`/`Allow-Headers`，含 `Authorization`、`x-api-key`；`Expose-Headers` 含 `Mcp-Session-Id`），`OPTIONS` 预检在鉴权前直接回 `204` — 基于浏览器的 MCP/REST 客户端无需代理即可直连。
 
-**代理层限流**：`RATE_LIMIT_PER_MIN`（默认 `120`，`0` 关闭）用 D1 滑动窗口计数表（`rate_limits`，迁移 `0004`）限制每个 `API_TOKEN` 每分钟请求数；超限返回 `429` 并带 `Retry-After: 60`。用于防止客户端令牌泄露/滥用拖垮上游 Key 池。表缺失（未执行迁移）时降级放行而不是报错。
+**代理层限流**：`RATE_LIMIT_PER_MIN`（默认 `120`，`0` 关闭）限制每个 `API_TOKEN` 每分钟请求数。计数在 isolate 内存里，不写 D1——以前每个请求写一行会打满免费版每日写入额度。因此限额是按 isolate 计算的（流量分散到多个 isolate 时不是全局一个桶）。管理后台的设置仍然覆盖环境变量，大约缓存一分钟，并在放行的请求、`PUT /api/settings` 和每小时 Cron 时刷新。超限返回 `429` 并带 `Retry-After`。`401`、`405`、`429` 不会访问 D1。旧的 `rate_limits` 表（迁移 `0004`）保留，方便回滚；新代码不再写入。
+
+同一个客户端如果连续把上游打失败（Key 池为空、超时、轮换放弃），几次之后会直接 `429`（带 `Retry-After`），不再选 Key、也不再请求 Tavily。所有上游 `fetch` 都用 `AbortController` 超时。Key 轮换最多 3 把或 15 秒。Research 在请求内最多轮询 12 秒，然后返回 `request_id`，用 `GET /research/:id` 继续查。每小时 Cron 会抢锁（迁移 `0006`，可选——没有这一列时，同一 isolate 内的标志仍能防止重叠），并在时间预算用尽时停下，不会自己重叠，也不会把所有 Key 扫成死循环。
 
 
 **管理后台**：打开 `/admin`，用 `ADMIN_KEY` 登录，添加上游 `tvly-...` Key。控制台支持 **中文 / EN**，统计分析默认折叠，点击后展开。

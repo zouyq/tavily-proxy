@@ -32,7 +32,7 @@ npx wrangler secret put ADMIN_KEY
 
 **MCP**
 
-The `/mcp` endpoint speaks the official **Streamable HTTP** transport (MCP 2025-03-26): `POST` carries JSON-RPC (single JSON or SSE response per `Accept`), `GET` opens the optional standalone SSE stream for server notifications, `DELETE` closes the session. The endpoint is stateless — no `Mcp-Session-Id` handshake required, every request authenticates with `API_TOKEN`. Any MCP client that supports remote Streamable HTTP works:
+The `/mcp` endpoint speaks the official **Streamable HTTP** transport (MCP 2025-03-26). `POST` carries JSON-RPC and always returns a single JSON body (the response stream is closed before the handler returns). `GET` does **not** open a standalone SSE stream — the spec allows a server to answer that with **405 Method Not Allowed**, which this proxy does immediately, before auth or D1, so clients stop retrying instead of holding a hung stream. `DELETE` closes a session (stateless here: `200`, nothing to tear down). No `Mcp-Session-Id` handshake. Any MCP client that supports remote Streamable HTTP works:
 
 ```json
 {
@@ -83,7 +83,9 @@ omp config set providers.webSearchOrder '["searxng"]'
 
 **Browser clients (CORS)**: every response carries `Access-Control-Allow-Origin: *` (also `Allow-Methods`/`Allow-Headers` incl. `Authorization`, `x-api-key`; `Expose-Headers` incl. `Mcp-Session-Id`), and `OPTIONS` preflights are answered with `204` before auth — browser-based MCP/REST clients work without a proxy.
 
-**Rate limiting (proxy-side)**: `RATE_LIMIT_PER_MIN` (default `120`, `0` disables) caps requests per `API_TOKEN` per minute using a D1 sliding-window counter (table `rate_limits`, migration `0004`); excess gets `429` with `Retry-After: 60`. This protects the upstream key pool from a leaked/abused client token. The limit bypasses if the table is missing (migration not applied) rather than erroring.
+**Rate limiting (proxy-side)**: `RATE_LIMIT_PER_MIN` (default `120`, `0` disables) caps requests per `API_TOKEN` per minute. The counter lives in isolate memory, not D1 — a D1 row per request burned the free-plan write quota. The limit is therefore per isolate (traffic spread across isolates is not one global bucket). The admin setting still overrides the env value; it is cached for about a minute and refreshed on an allowed request, on `PUT /api/settings`, and on the hourly cron. Excess gets `429` with `Retry-After`. `401`, `405`, and `429` do not touch D1. The old `rate_limits` table (migration `0004`) is left in place so a rollback still works; new code does not write it.
+
+A client that keeps failing upstream (empty pool, timeouts, key rotation giving up) is short-circuited after a few failures: further calls get `429` with `Retry-After` before any key-pool or Tavily work. Upstream fetches time out via `AbortController`. Key rotation stops after 3 keys or 15s. Inline research polling stops after 12s and returns `request_id` for `GET /research/:id`. The hourly cron takes a lock (migration `0006`, optional — without the column an in-isolate flag still blocks same-isolate overlap) and stops at a time budget so it cannot overlap itself or loop every key.
 
 
 **Admin**: open `/admin`, sign in with `ADMIN_KEY`, add upstream `tvly-...` keys. The console supports **EN / 中文** and collapses Analytics until you expand it.

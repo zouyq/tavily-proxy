@@ -11,6 +11,15 @@
  * when such healthy keys exist (avoids sticky flaky keys before deprecate).
  */
 
+import {
+  CRON_LOCK_SECS,
+  UPSTREAM_FETCH_TIMEOUT_MS,
+  cronLockHeld,
+  fetchTextWithTimeout,
+  overBudget,
+  type DeadlineOpts,
+} from "./guard.js";
+
 export type KeyStatus = "active" | "exhausted" | "deprecated";
 export type ErrorType = "none" | "network" | "quota" | "auth" | "rate_limit";
 export type LoadBalanceStrategy = "lru" | "round_robin" | "least_requests" | "most_remaining";
@@ -30,7 +39,12 @@ export const MAX_USAGE_SYNC_INTERVAL_SECS = 24 * 60 * 60;
 const SYNC_START_DEBOUNCE_SECS = 60;
 const USAGE_SYNC_GAP_MS = 3000;
 const USAGE_SYNC_GAP_JITTER_MS = 2000;
-const SYNC_LOCK_SECS = 15 * 60;
+/**
+ * How long a crashed sync keeps the lock. The work itself stops at the
+ * request/cron deadline (well under a minute), so a 15-minute lock would
+ * only block the next hourly run after a kill.
+ */
+const SYNC_LOCK_SECS = 90;
 const RESEARCH_OWNER_TTL_SECS = 60 * 60;
 
 export const USAGE_SYNC_INTERVAL_PRESETS = [
@@ -68,17 +82,31 @@ export type SyncUsageOptions = {
    * quota_reset_at (monthly probe), even if /usage briefly reports credits.
    */
   allowReviveExhausted?: boolean;
+  /** Caller already holds the cron/sync lock. */
+  skipLock?: boolean;
+  deadlineMs?: number;
+  maxKeys?: number;
+  signal?: AbortSignal;
 };
 
 export type SyncAllResult = {
   synced: number;
   skipped: number;
+  /** True when the deadline or key cap stopped the loop before every key. */
+  stoppedEarly?: boolean;
 };
 
 export type ProbeResult = {
   probed: number;
   revived: number;
   skipped: number;
+  stoppedEarly?: boolean;
+};
+
+export type RunBudget = {
+  deadlineMs?: number;
+  maxKeys?: number;
+  signal?: AbortSignal;
 };
 
 export interface KeyInfo {
@@ -232,6 +260,52 @@ export function maskKey(apiKey: string): string {
 
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+/** Sleep, but not past `deadlineMs`. Returns false when the budget is already spent. */
+async function sleepBounded(ms: number, deadlineMs?: number): Promise<boolean> {
+  const now = Date.now();
+  if (deadlineMs !== undefined && now >= deadlineMs) return false;
+  const wait = deadlineMs !== undefined ? Math.min(ms, Math.max(0, deadlineMs - now)) : ms;
+  if (wait <= 0) return deadlineMs === undefined;
+  await sleep(wait);
+  return deadlineMs === undefined || Date.now() < deadlineMs;
+}
+
+function budgetHit(budget: RunBudget | undefined, processed: number): boolean {
+  if (!budget) return false;
+  if (budget.signal?.aborted) return true;
+  return overBudget(
+    budget.deadlineMs ?? Number.POSITIVE_INFINITY,
+    processed,
+    budget.maxKeys ?? Number.POSITIVE_INFINITY
+  );
+}
+
+function callMetaSql(
+  meta: KeyCallMeta | undefined,
+  now: number
+): { sql: string; binds: Array<string | number> } {
+  if (!meta) return { sql: "", binds: [] };
+  return {
+    sql: `,
+        last_call_at = ?,
+        last_call_endpoint = ?,
+        last_call_status = ?,
+        last_client_ip = ?,
+        last_colo = ?,
+        last_country = ?,
+        last_user_agent = ?`,
+    binds: [
+      now,
+      (meta.endpoint || "").slice(0, 80),
+      (meta.status || "").slice(0, 40),
+      (meta.clientIp || "").slice(0, 80),
+      (meta.colo || "").slice(0, 16),
+      (meta.country || "").slice(0, 8),
+      (meta.userAgent || "").slice(0, 200),
+    ],
+  };
 }
 
 function usageSyncGapMs(): number {
@@ -442,15 +516,16 @@ export type UsageSnapshot = {
   planName: string;
 };
 
-export async function queryUsage(apiKey: string): Promise<UsageSnapshot> {
-  const res = await fetch(USAGE_BASE, {
+export async function queryUsage(apiKey: string, opts?: DeadlineOpts): Promise<UsageSnapshot> {
+  const res = await fetchTextWithTimeout(USAGE_BASE, {
     headers: { Authorization: `Bearer ${apiKey}` },
+    signal: opts?.signal,
+    timeoutMs: opts?.timeoutMs ?? UPSTREAM_FETCH_TIMEOUT_MS,
   });
-  if (!res.ok) {
-    const text = await res.text();
-    throw new Error(`Tavily API error ${res.status}: ${text}`);
+  if (res.status < 200 || res.status >= 300) {
+    throw new Error(`Tavily API error ${res.status}: ${res.text}`);
   }
-  const data = (await res.json()) as {
+  const data = JSON.parse(res.text) as {
     key: {
       usage: number;
       limit: number | null;
@@ -845,7 +920,12 @@ export function isQuotaExhaustedError(statusOrMessage: number | string, detail =
   );
 }
 
-export async function markExhausted(db: D1Database, apiKey: string, message = ""): Promise<void> {
+export async function markExhausted(
+  db: D1Database,
+  apiKey: string,
+  message = "",
+  meta?: KeyCallMeta
+): Promise<void> {
   const now = nowSecs();
   const row = await getKeyRow(db, apiKey);
   // Keep the first monthly reset timestamp if already exhausted this cycle.
@@ -853,6 +933,7 @@ export async function markExhausted(db: D1Database, apiKey: string, message = ""
     row?.status === "exhausted" && row.quota_reset_at > now
       ? row.quota_reset_at
       : nextMonthStartUtcSecs(now);
+  const call = callMetaSql(meta, now);
   await db
     .prepare(
       `UPDATE keys SET
@@ -862,9 +943,10 @@ export async function markExhausted(db: D1Database, apiKey: string, message = ""
         last_error = ?,
         last_error_type = 'quota',
         credit_remaining = 0
+        ${call.sql}
       WHERE api_key = ?`
     )
-    .bind(now, resetAt, message.slice(0, 300), apiKey)
+    .bind(now, resetAt, message.slice(0, 300), ...call.binds, apiKey)
     .run();
 }
 
@@ -879,16 +961,23 @@ export async function isKeySelectable(db: D1Database, apiKey: string): Promise<b
   return true;
 }
 
-export async function setCooldown(db: D1Database, apiKey: string, cooldownUntil: number): Promise<void> {
+export async function setCooldown(
+  db: D1Database,
+  apiKey: string,
+  cooldownUntil: number,
+  meta?: KeyCallMeta
+): Promise<void> {
+  const call = callMetaSql(meta, nowSecs());
   await db
     .prepare(
       `UPDATE keys SET
         cooldown_until = MAX(cooldown_until, ?),
         last_error_type = 'rate_limit',
         last_error = 'rate limited (429)'
+        ${call.sql}
       WHERE api_key = ?`
     )
-    .bind(cooldownUntil, apiKey)
+    .bind(cooldownUntil, ...call.binds, apiKey)
     .run();
 }
 
@@ -896,7 +985,8 @@ export async function recordNetworkFailure(
   db: D1Database,
   apiKey: string,
   message: string,
-  errorType: "network" | "auth" = "network"
+  errorType: "network" | "auth" = "network",
+  meta?: KeyCallMeta
 ): Promise<KeyInfo | null> {
   const config = await getPoolConfig(db);
   const row = await getKeyRow(db, apiKey);
@@ -912,6 +1002,7 @@ export async function recordNetworkFailure(
   // each failure pushes the key out of the candidate window for 2^n seconds.
   const backoffSecs = Math.min(60, Math.pow(2, failures));
   const cooldownUntil = now + backoffSecs;
+  const call = callMetaSql(meta, now);
 
   await db
     .prepare(
@@ -923,6 +1014,7 @@ export async function recordNetworkFailure(
         status = CASE WHEN ? THEN 'deprecated' ELSE status END,
         status_changed_at = CASE WHEN ? THEN ? ELSE status_changed_at END,
         deprecated_at = CASE WHEN ? THEN ? ELSE deprecated_at END
+        ${call.sql}
       WHERE api_key = ?`
     )
     .bind(
@@ -935,6 +1027,7 @@ export async function recordNetworkFailure(
       now,
       deprecate ? 1 : 0,
       now,
+      ...call.binds,
       apiKey
     )
     .run();
@@ -947,7 +1040,8 @@ export async function recordSuccess(
   db: D1Database,
   apiKey: string,
   endpoint: CostEndpoint,
-  creditsUsed: number | null
+  creditsUsed: number | null,
+  meta?: KeyCallMeta
 ): Promise<KeyInfo | null> {
   const config = await getPoolConfig(db);
   const cost = Math.max(0, Math.floor(creditsUsed ?? defaultCostForEndpoint(config, endpoint)));
@@ -970,6 +1064,7 @@ export async function recordSuccess(
   const researchUsage = row.research_usage + (endpoint === "research" ? cost : 0);
 
   const exhausted = limit > 0 && remaining <= 0;
+  const call = callMetaSql(meta, now);
 
   await db
     .prepare(
@@ -984,6 +1079,7 @@ export async function recordSuccess(
         status = CASE WHEN ? THEN 'exhausted' ELSE status END,
         status_changed_at = CASE WHEN ? THEN ? ELSE status_changed_at END,
         quota_reset_at = CASE WHEN ? THEN ? ELSE quota_reset_at END
+        ${call.sql}
       WHERE api_key = ?`
     )
     .bind(
@@ -999,6 +1095,7 @@ export async function recordSuccess(
       now,
       exhausted ? 1 : 0,
       nextMonthStartUtcSecs(now),
+      ...call.binds,
       apiKey
     )
     .run();
@@ -1100,7 +1197,7 @@ export async function syncKeyUsage(
   }
 
   try {
-    const snap = await queryUsage(apiKey);
+    const snap = await queryUsage(apiKey, { signal: opts.signal });
     const fields = applyUsageFields(snap, now);
     // Don't overwrite deprecated unless force revive path sets status explicitly.
     const keepDeprecated = row.status === "deprecated" && !opts.force;
@@ -1179,6 +1276,53 @@ export async function syncKeyUsage(
   return { ...rowToKey(updated), skipped: false };
 }
 
+async function tryAcquireSyncLock(db: D1Database, now: number): Promise<boolean> {
+  const result = await db
+    .prepare(
+      `UPDATE settings SET sync_lock_until = ?, last_sync_started_at = ?
+       WHERE id = 1 AND sync_lock_until <= ?`
+    )
+    .bind(now + SYNC_LOCK_SECS, now, now)
+    .run();
+  return (result.meta.changes ?? 0) > 0;
+}
+
+async function releaseSyncLock(db: D1Database): Promise<void> {
+  await db.prepare(`UPDATE settings SET sync_lock_until = 0 WHERE id = 1`).run();
+}
+
+/**
+ * Cross-isolate cron lock. Returns false when another run holds it.
+ * If migration 0006 is not applied yet, returns true and the in-isolate
+ * flag in scheduled() is the only overlap guard.
+ */
+export async function tryAcquireCronLock(db: D1Database, now = nowSecs()): Promise<boolean> {
+  try {
+    const result = await db
+      .prepare(
+        `UPDATE settings SET cron_lock_until = ?
+         WHERE id = 1 AND cron_lock_until <= ?`
+      )
+      .bind(now + CRON_LOCK_SECS, now)
+      .run();
+    return (result.meta.changes ?? 0) > 0;
+  } catch (err) {
+    console.error(
+      "[cron] lock column unavailable (apply migration 0006):",
+      err instanceof Error ? err.message : String(err)
+    );
+    return true;
+  }
+}
+
+export async function releaseCronLock(db: D1Database): Promise<void> {
+  try {
+    await db.prepare(`UPDATE settings SET cron_lock_until = 0 WHERE id = 1`).run();
+  } catch (err) {
+    console.error("[cron] lock release failed:", err instanceof Error ? err.message : String(err));
+  }
+}
+
 export async function syncAllUsage(
   db: D1Database,
   opts: SyncUsageOptions = {}
@@ -1186,18 +1330,25 @@ export async function syncAllUsage(
   const keys = await listKeys(db);
   if (keys.length === 0) return { synced: 0, skipped: 0 };
 
-  const config = await getPoolConfig(db);
   const now = nowSecs();
-
-  if (config.syncLockUntil > now) {
-    return { synced: 0, skipped: keys.length };
+  let release = false;
+  if (!opts.skipLock) {
+    const config = await getPoolConfig(db);
+    if (cronLockHeld(config.syncLockUntil, now)) {
+      return { synced: 0, skipped: keys.length };
+    }
+    if (!opts.force && config.lastSyncStartedAt > 0 && now - config.lastSyncStartedAt < SYNC_START_DEBOUNCE_SECS) {
+      return { synced: 0, skipped: keys.length };
+    }
+    release = await tryAcquireSyncLock(db, now);
+    if (!release) return { synced: 0, skipped: keys.length };
   }
 
-  if (!opts.force && config.lastSyncStartedAt > 0 && now - config.lastSyncStartedAt < SYNC_START_DEBOUNCE_SECS) {
-    return { synced: 0, skipped: keys.length };
-  }
-
-  await setPoolConfig(db, { lastSyncStartedAt: now, syncLockUntil: now + SYNC_LOCK_SECS });
+  const budget: RunBudget = {
+    deadlineMs: opts.deadlineMs,
+    maxKeys: opts.maxKeys,
+    signal: opts.signal,
+  };
 
   const ordered = keys
     .filter((k) => k.status === "active" || opts.force)
@@ -1207,10 +1358,23 @@ export async function syncAllUsage(
   let synced = 0;
   let skipped = keys.length - ordered.length;
   let needGap = false;
+  let processed = 0;
+  let stoppedEarly = false;
 
   try {
     for (const key of ordered) {
-      if (needGap) await sleep(usageSyncGapMs());
+      if (budgetHit(budget, processed)) {
+        stoppedEarly = true;
+        break;
+      }
+      if (needGap) {
+        const stillTime = await sleepBounded(usageSyncGapMs(), budget.deadlineMs);
+        if (!stillTime) {
+          stoppedEarly = true;
+          break;
+        }
+      }
+      processed += 1;
       const result = await syncKeyUsage(db, key.apiKey, opts);
       if (result.skipped) skipped += 1;
       else {
@@ -1219,10 +1383,10 @@ export async function syncAllUsage(
       }
     }
   } finally {
-    await setPoolConfig(db, { syncLockUntil: 0 });
+    if (release) await releaseSyncLock(db);
   }
 
-  return { synced, skipped };
+  return { synced, skipped, stoppedEarly };
 }
 
 export async function hasStaleUsage(db: D1Database): Promise<boolean> {
@@ -1241,8 +1405,8 @@ export async function resetRequestCounts(db: D1Database): Promise<number> {
   return result.meta.changes ?? 0;
 }
 
-/** Hourly: probe deprecated keys; revive if /usage works. */
-export async function probeDeprecatedKeys(db: D1Database): Promise<ProbeResult> {
+/** Hourly: probe deprecated keys; revive if /usage works. Stops at `budget`. */
+export async function probeDeprecatedKeys(db: D1Database, budget?: RunBudget): Promise<ProbeResult> {
   const result = await db
     .prepare(`SELECT * FROM keys WHERE status = 'deprecated' ORDER BY deprecated_at ASC`)
     .all<KeyRow>();
@@ -1251,12 +1415,23 @@ export async function probeDeprecatedKeys(db: D1Database): Promise<ProbeResult> 
   let revived = 0;
   let skipped = 0;
   let needGap = false;
+  let stoppedEarly = false;
 
   for (const row of rows) {
-    if (needGap) await sleep(usageSyncGapMs());
+    if (budgetHit(budget, probed)) {
+      stoppedEarly = true;
+      break;
+    }
+    if (needGap) {
+      const stillTime = await sleepBounded(usageSyncGapMs(), budget?.deadlineMs);
+      if (!stillTime) {
+        stoppedEarly = true;
+        break;
+      }
+    }
     probed += 1;
     try {
-      const snap = await queryUsage(row.api_key);
+      const snap = await queryUsage(row.api_key, { signal: budget?.signal });
       const now = nowSecs();
       const fields = applyUsageFields(snap, now);
       await db
@@ -1296,11 +1471,11 @@ export async function probeDeprecatedKeys(db: D1Database): Promise<ProbeResult> 
     }
   }
 
-  return { probed, revived, skipped };
+  return { probed, revived, skipped, stoppedEarly };
 }
 
-/** Hourly :15: probe exhausted keys near quota reset. */
-export async function probeExhaustedKeys(db: D1Database): Promise<ProbeResult> {
+/** Hourly: probe exhausted keys near quota reset. Stops at `budget`. */
+export async function probeExhaustedKeys(db: D1Database, budget?: RunBudget): Promise<ProbeResult> {
   const config = await getPoolConfig(db);
   const now = nowSecs();
   const deadline = now + config.quotaProbeLeadSecs;
@@ -1320,12 +1495,23 @@ export async function probeExhaustedKeys(db: D1Database): Promise<ProbeResult> {
   let revived = 0;
   let skipped = 0;
   let needGap = false;
+  let stoppedEarly = false;
 
   for (const row of rows) {
-    if (needGap) await sleep(usageSyncGapMs());
+    if (budgetHit(budget, probed)) {
+      stoppedEarly = true;
+      break;
+    }
+    if (needGap) {
+      const stillTime = await sleepBounded(usageSyncGapMs(), budget?.deadlineMs);
+      if (!stillTime) {
+        stoppedEarly = true;
+        break;
+      }
+    }
     probed += 1;
     try {
-      const snap = await queryUsage(row.api_key);
+      const snap = await queryUsage(row.api_key, { signal: budget?.signal });
       const fields = applyUsageFields(snap, nowSecs());
       const t = nowSecs();
       await db
@@ -1368,7 +1554,7 @@ export async function probeExhaustedKeys(db: D1Database): Promise<ProbeResult> {
     }
   }
 
-  return { probed, revived, skipped };
+  return { probed, revived, skipped, stoppedEarly };
 }
 
 export async function rememberResearchOwner(

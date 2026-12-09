@@ -3,6 +3,21 @@ import type { Context } from "hono";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
 import { z } from "zod";
+import {
+  AttemptBudget,
+  FailureBreaker,
+  MemoryRateLimiter,
+  REQUEST_BUDGET_MS,
+  CRON_BUDGET_MS,
+  CRON_MAX_KEYS,
+  RATE_CONFIG_TTL_MS,
+  isMcpEndpoint,
+  isToolCall,
+  linkAbort,
+  mcpAllowsMethod,
+  sha256Hex,
+  type DeadlineOpts,
+} from "./guard.js";
 import * as tavilyClient from "./tavily-client.js";
 import {
   pickBestKey,
@@ -30,6 +45,8 @@ import {
   probeExhaustedKeys,
   rememberResearchOwner,
   lookupResearchOwner,
+  tryAcquireCronLock,
+  releaseCronLock,
   LOAD_BALANCE_STRATEGIES,
   USAGE_SYNC_INTERVAL_PRESETS,
   type LoadBalanceStrategy,
@@ -57,6 +74,21 @@ type Env = {
   /** Requests per token per minute proxied upstream (0 = unlimited). Default 120. */
   RATE_LIMIT_PER_MIN?: string;
 };
+
+type AppEnv = { Bindings: Env; Variables: { tokenHash: string } };
+
+type UpstreamCall = {
+  signal?: AbortSignal;
+  tokenHash?: string;
+};
+
+const rateLimiter = new MemoryRateLimiter();
+const failureBreaker = new FailureBreaker();
+
+/** Same-isolate overlap guard. The D1 cron lock covers other isolates. */
+let cronRunning = false;
+
+let rateConfigCache: { value: number; at: number } | null = null;
 
 /** Fallback cooldown when Retry-After is missing/not parseable. */
 const DEFAULT_COOLDOWN_SECS = 60;
@@ -147,7 +179,7 @@ function parseRetryAfterHeader(value: string | null): number {
   return DEFAULT_COOLDOWN_SECS;
 }
 
-function bearerToken(c: Context<{ Bindings: Env }>): string | null {
+function bearerToken(c: Context<AppEnv>): string | null {
   const auth = c.req.header("authorization");
   if (!auth) return null;
   const match = /^Bearer\s+(.+)$/i.exec(auth.trim());
@@ -160,7 +192,7 @@ function bearerToken(c: Context<{ Bindings: Env }>): string | null {
  *   ?tavilyApiKey=<token>
  *   x-api-key: <token>
  */
-function extractApiToken(c: Context<{ Bindings: Env }>): string | null {
+function extractApiToken(c: Context<AppEnv>): string | null {
   const fromBearer = bearerToken(c);
   if (fromBearer) return fromBearer;
 
@@ -180,7 +212,7 @@ function extractApiToken(c: Context<{ Bindings: Env }>): string | null {
  *   Authorization: Bearer <token>
  *   x-api-key: <token>
  */
-function extractAdminToken(c: Context<{ Bindings: Env }>): string | null {
+function extractAdminToken(c: Context<AppEnv>): string | null {
   const adminHeader = c.req.header("x-admin-key");
   if (adminHeader?.trim()) return adminHeader.trim();
 
@@ -225,6 +257,7 @@ function rateLimitPerMin(env: Env): number {
 /**
  * Effective per-token ceiling: admin setting wins (0 = disabled),
  * otherwise env RATE_LIMIT_PER_MIN, otherwise the global default.
+ * Called only from the cache refresh of an allowed request, never from a 401/405/429.
  */
 async function effectiveRateLimitPerMin(db: D1Database, env: Env): Promise<number> {
   try {
@@ -238,50 +271,28 @@ async function effectiveRateLimitPerMin(db: D1Database, env: Env): Promise<numbe
   return rateLimitPerMin(env);
 }
 
-/**
- * Proxy-side rate limit: one window per (token, minute) row in D1.
- * Returns an error response when over the limit, null otherwise.
- */
-async function enforceRateLimit(
-  db: D1Database,
-  token: string,
-  limitPerMin: number
-): Promise<Response | null> {
-  if (limitPerMin <= 0) return null; // disabled
-  const enc = new TextEncoder();
-  const digest = await crypto.subtle.digest("SHA-256", enc.encode("rl:" + token));
-  const tokenHash = [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, "0")).join("");
-  const windowStart = Math.floor(Date.now() / 1000 / 60) * 60;
-
-  try {
-    await db
-      .prepare(
-        `INSERT INTO rate_limits (token_hash, window_start, request_count)
-         VALUES (?, ?, 1)
-         ON CONFLICT(token_hash, window_start)
-         DO UPDATE SET request_count = request_count + 1`
-      )
-      .bind(tokenHash, windowStart)
-      .run();
-    const row = await db
-      .prepare(
-        `SELECT request_count FROM rate_limits WHERE token_hash = ? AND window_start = ?`
-      )
-      .bind(tokenHash, windowStart)
-      .first<{ request_count: number }>();
-    if (row && row.request_count > limitPerMin) {
-      return rateLimitResponse(row.request_count, limitPerMin);
-    }
-  } catch (err) {
-    // Never take the proxy down because the rate-limit table is missing
-    // (e.g. deployment without the migration applied): log and allow.
-    console.error("[ratelimit] bypassed:", err instanceof Error ? err.message : String(err));
-    return null;
+function peekRateLimit(env: Env): number {
+  if (rateConfigCache && Date.now() - rateConfigCache.at < RATE_CONFIG_TTL_MS) {
+    return rateConfigCache.value;
   }
-  return null;
+  return rateLimitPerMin(env);
 }
 
-function rateLimitResponse(count: number, limit: number): Response {
+function rememberRateLimit(value: number): void {
+  rateConfigCache = { value, at: Date.now() };
+}
+
+/**
+ * Per-isolate counter. No D1. `limitPerMin` comes from the in-memory cache
+ * (env default until an allowed request refreshes the admin setting).
+ */
+function enforceRateLimit(tokenHash: string, limitPerMin: number): Response | null {
+  const decision = rateLimiter.consume(tokenHash, limitPerMin);
+  if (!decision.limited) return null;
+  return rateLimitResponse(decision.count, limitPerMin, decision.retryAfter);
+}
+
+function rateLimitResponse(count: number, limit: number, retryAfter: number): Response {
   return new Response(
     JSON.stringify({
       detail: {
@@ -290,9 +301,68 @@ function rateLimitResponse(count: number, limit: number): Response {
     }),
     {
       status: 429,
-      headers: { "Content-Type": "application/json", "Retry-After": "60" },
+      headers: {
+        "Content-Type": "application/json",
+        "Retry-After": String(retryAfter),
+      },
     }
   );
+}
+
+function breakerResponse(retryAfter: number): Response {
+  return new Response(
+    JSON.stringify({
+      detail: {
+        error: `Upstream is failing for this token. Retry after ${retryAfter}s.`,
+      },
+    }),
+    {
+      status: 429,
+      headers: {
+        "Content-Type": "application/json",
+        "Retry-After": String(retryAfter),
+      },
+    }
+  );
+}
+
+/** 405 before auth, D1, or the MCP SDK. Spec: no GET SSE means Method Not Allowed. */
+function mcpMethodNotAllowed(): Response {
+  const headers = new Headers(corsHeaders());
+  headers.set("Allow", "POST, DELETE");
+  headers.set("Content-Type", "application/json");
+  headers.set("Retry-After", "60");
+  return new Response(
+    JSON.stringify({
+      jsonrpc: "2.0",
+      error: { code: -32000, message: "Method not allowed." },
+      id: null,
+    }),
+    { status: 405, headers }
+  );
+}
+
+function markUpstreamFailure(tokenHash?: string): void {
+  if (tokenHash) failureBreaker.noteFailure(tokenHash);
+}
+
+function markUpstreamSuccess(tokenHash?: string): void {
+  if (tokenHash) failureBreaker.noteSuccess(tokenHash);
+}
+
+function openBreaker(tokenHash: string): Response | null {
+  const retryAfter = failureBreaker.retryAfter(tokenHash);
+  if (retryAfter <= 0) return null;
+  return breakerResponse(retryAfter);
+}
+
+async function withUpstream<T>(c: Context<AppEnv>, fn: (call: UpstreamCall) => Promise<T>): Promise<T> {
+  const linked = linkAbort(c.req.raw.signal, REQUEST_BUDGET_MS);
+  try {
+    return await fn({ signal: linked.signal, tokenHash: c.get("tokenHash") });
+  } finally {
+    linked.dispose();
+  }
 }
 function getApiToken(env: Env): string {
   return (env.API_TOKEN || env.AUTH_KEY || "").trim();
@@ -319,7 +389,7 @@ function unauthorizedAdmin() {
   return { error: "Unauthorized" };
 }
 
-const app = new Hono<{ Bindings: Env }>();
+const app = new Hono<AppEnv>();
 
 /** CORS headers for browser-based MCP/REST clients (no cookies, token in header). */
 function corsHeaders(): Record<string, string> {
@@ -342,6 +412,14 @@ app.use("*", async (c, next) => {
       status: 204,
       headers: corsHeaders(),
     });
+  }
+  // GET /mcp is the Streamable HTTP standalone SSE stream. This server does
+  // not offer one (stateless, no server-initiated messages). The SDK transport
+  // would otherwise return a ReadableStream that never enqueues a byte, which
+  // the Workers runtime cancels as a hung request and clients reconnect forever.
+  // Answer 405 before auth or D1. POST and DELETE still fall through.
+  if (isMcpEndpoint(c.req.path) && !mcpAllowsMethod(c.req.method)) {
+    return mcpMethodNotAllowed();
   }
   await next();
   // c.header() appends to the (read-only) response built by the inner chain —
@@ -409,10 +487,25 @@ app.use("*", async (c, next) => {
     );
   }
 
-  // Proxy-side rate limit (protects the upstream key pool from a leaky token).
-  const limited = await enforceRateLimit(c.env.DB, token, await effectiveRateLimitPerMin(c.env.DB, c.env));
+  // Hash only. The raw token is not kept in the per-isolate maps.
+  const tokenHash = await sha256Hex("rl:" + token);
+  c.set("tokenHash", tokenHash);
+
+  // Memory counter. A 429 here does not read or write D1. The admin override
+  // is refreshed only after a request is allowed (and from PUT /api/settings).
+  const limited = enforceRateLimit(tokenHash, peekRateLimit(c.env));
   if (limited) {
     return limited;
+  }
+  if (!rateConfigCache || Date.now() - rateConfigCache.at >= RATE_CONFIG_TTL_MS) {
+    const env = c.env;
+    c.executionCtx.waitUntil(
+      effectiveRateLimitPerMin(env.DB, env)
+        .then((value) => rememberRateLimit(value))
+        .catch(() => {
+          // Keep the env/default ceiling already used for this request.
+        })
+    );
   }
 
   return next();
@@ -429,87 +522,85 @@ app.post("/api/auth", (c) => {
 // ---------------------------------------------------------------------------
 // Helper: call a Tavily tool with automatic key fallback.
 // ---------------------------------------------------------------------------
+function mcpToolError(text: string): { content: Array<{ type: "text"; text: string }>; isError: true } {
+  return { content: [{ type: "text", text }], isError: true };
+}
+
 async function withKeyFallback(
   db: D1Database,
   toolName: string,
   fn: (apiKey: string) => Promise<unknown>,
-  clientMeta: Pick<KeyCallMeta, "clientIp" | "colo" | "country" | "userAgent"> = {}
+  clientMeta: Pick<KeyCallMeta, "clientIp" | "colo" | "country" | "userAgent"> = {},
+  call: UpstreamCall = {}
 ): Promise<{ content: Array<{ type: "text"; text: string }>; isError?: boolean }> {
   const triedKeys = new Set<string>();
   const endpoint = toolToEndpoint(toolName);
+  const budget = new AttemptBudget();
+  const signal = call.signal;
 
-  while (true) {
+  while (budget.claim()) {
+    if (signal?.aborted) {
+      markUpstreamFailure(call.tokenHash);
+      return mcpToolError(`Error calling Tavily ${toolName}: request timed out`);
+    }
     const apiKey = await pickBestKey(db);
     if (!apiKey || triedKeys.has(apiKey)) {
-      return {
-        content: [
-          {
-            type: "text",
-            text: "Error: No available API keys in the pool. Please add keys first.",
-          },
-        ],
-        isError: true,
-      };
+      markUpstreamFailure(call.tokenHash);
+      return mcpToolError("Error: No available API keys in the pool. Please add keys first.");
     }
     triedKeys.add(apiKey);
     console.log(`[MCP] ${toolName} using key: ${maskKey(apiKey)}`);
+    const meta = (status: string): KeyCallMeta => ({ endpoint: toolName, status, ...clientMeta });
 
     try {
       const result = await fn(apiKey);
-      await recordSuccess(db, apiKey, endpoint, tavilyClient.extractCreditsUsed(result));
-      await recordKeyCall(db, apiKey, {
-        endpoint: toolName,
-        status: "ok",
-        ...clientMeta,
-      });
+      await recordSuccess(db, apiKey, endpoint, tavilyClient.extractCreditsUsed(result), meta("ok"));
+      markUpstreamSuccess(call.tokenHash);
       return {
         content: [{ type: "text", text: JSON.stringify(result, null, 2) }],
       };
     } catch (err: unknown) {
       const message = err instanceof Error ? err.message : String(err);
 
+      if (signal?.aborted) {
+        markUpstreamFailure(call.tokenHash);
+        return mcpToolError(`Error calling Tavily ${toolName}: request timed out`);
+      }
+
       if (isQuotaExhaustedError(message)) {
         console.error(`[MCP] ${toolName} key ${maskKey(apiKey)} quota exhausted — parked until next month`);
-        await markExhausted(db, apiKey, message);
-        await recordKeyCall(db, apiKey, { endpoint: toolName, status: "quota_exhausted", ...clientMeta });
+        await markExhausted(db, apiKey, message, meta("quota_exhausted"));
         continue;
       }
 
       if (/Tavily API error 429/.test(message)) {
         const cooldown = parseRetryAfter(message);
         console.error(`[MCP] ${toolName} key ${maskKey(apiKey)} rate limited (429), cooling for ${cooldown}s`);
-        await setCooldown(db, apiKey, nowSecs() + cooldown);
-        await recordKeyCall(db, apiKey, { endpoint: toolName, status: "429", ...clientMeta });
+        await setCooldown(db, apiKey, nowSecs() + cooldown, meta("429"));
         continue;
       }
 
       if (/Tavily API error (401|403)/.test(message)) {
         console.error(`[MCP] ${toolName} key ${maskKey(apiKey)} auth error`);
-        await recordNetworkFailure(db, apiKey, message, "auth");
-        await recordKeyCall(db, apiKey, {
-          endpoint: toolName,
-          status: /403/.test(message) ? "403" : "401",
-          ...clientMeta,
-        });
+        await recordNetworkFailure(db, apiKey, message, "auth", meta(/403/.test(message) ? "403" : "401"));
         continue;
       }
 
-      if (/Tavily API error 5\d\d/.test(message) || /fetch failed|network|timeout|Timed out/i.test(message)) {
+      if (/Tavily API error 5\d\d/.test(message) || /fetch failed|network|timeout|aborted|AbortError/i.test(message)) {
         console.error(`[MCP] ${toolName} key ${maskKey(apiKey)} network/server error`);
-        await recordNetworkFailure(db, apiKey, message, "network");
-        await recordKeyCall(db, apiKey, { endpoint: toolName, status: "network_error", ...clientMeta });
+        await recordNetworkFailure(db, apiKey, message, "network", meta("network_error"));
         continue;
       }
 
       // Unexpected errors: count as network failure, then surface to client.
-      await recordNetworkFailure(db, apiKey, message, "network");
-      await recordKeyCall(db, apiKey, { endpoint: toolName, status: "error", ...clientMeta });
-      return {
-        content: [{ type: "text", text: `Error calling Tavily ${toolName}: ${message}` }],
-        isError: true,
-      };
+      await recordNetworkFailure(db, apiKey, message, "network", meta("error"));
+      markUpstreamFailure(call.tokenHash);
+      return mcpToolError(`Error calling Tavily ${toolName}: ${message}`);
     }
   }
+
+  markUpstreamFailure(call.tokenHash);
+  return mcpToolError(`Error calling Tavily ${toolName}: gave up after ${budget.used} key attempts`);
 }
 
 type RestProxyResult =
@@ -522,12 +613,23 @@ async function restWithKeyFallback(
   method: "GET" | "POST",
   body?: Record<string, unknown>,
   preferredKey?: string | null,
-  clientMeta: Pick<KeyCallMeta, "clientIp" | "colo" | "country" | "userAgent"> = {}
+  clientMeta: Pick<KeyCallMeta, "clientIp" | "colo" | "country" | "userAgent"> = {},
+  call: UpstreamCall = {}
 ): Promise<RestProxyResult> {
   const triedKeys = new Set<string>();
   const costEndpoint = tavilyClient.endpointFromPath(endpoint);
+  const budget = new AttemptBudget();
+  const signal = call.signal;
 
-  while (true) {
+  while (budget.claim()) {
+    if (signal?.aborted) {
+      markUpstreamFailure(call.tokenHash);
+      return {
+        ok: false,
+        status: 504,
+        data: { detail: { error: "Upstream request timed out." } },
+      };
+    }
     let apiKey: string | null = null;
     if (preferredKey && !triedKeys.has(preferredKey) && (await isKeySelectable(db, preferredKey))) {
       apiKey = preferredKey;
@@ -536,6 +638,7 @@ async function restWithKeyFallback(
       apiKey = await pickBestKey(db);
     }
     if (!apiKey || triedKeys.has(apiKey)) {
+      markUpstreamFailure(call.tokenHash);
       return {
         ok: false,
         status: 503,
@@ -549,51 +652,76 @@ async function restWithKeyFallback(
     triedKeys.add(apiKey);
     preferredKey = null;
     console.log(`[REST] ${method} ${endpoint} using key: ${maskKey(apiKey)}`);
+    const meta = (status: string): KeyCallMeta => ({ endpoint, status, ...clientMeta });
 
     let result: tavilyClient.TavilyHttpResult;
     try {
-      result = await tavilyClient.tavilyRequestRaw(endpoint, method, apiKey, body);
+      result = await tavilyClient.tavilyRequestRaw(endpoint, method, apiKey, body, { signal });
     } catch (err: unknown) {
       const message = err instanceof Error ? err.message : String(err);
       console.error(`[REST] key ${maskKey(apiKey)} network error: ${message}`);
-      await recordNetworkFailure(db, apiKey, message, "network");
-      await recordKeyCall(db, apiKey, { endpoint, status: "network_error", ...clientMeta });
+      await recordNetworkFailure(db, apiKey, message, "network", meta("network_error"));
+      if (signal?.aborted) {
+        markUpstreamFailure(call.tokenHash);
+        return {
+          ok: false,
+          status: 504,
+          data: { detail: { error: "Upstream request timed out." } },
+        };
+      }
       continue;
     }
 
     if (isQuotaExhaustedError(result.status, JSON.stringify(result.data))) {
       console.error(`[REST] key ${maskKey(apiKey)} quota exhausted — parked until next month`);
-      await markExhausted(db, apiKey, `upstream ${result.status}`);
-      await recordKeyCall(db, apiKey, { endpoint, status: "quota_exhausted", ...clientMeta });
+      await markExhausted(db, apiKey, `upstream ${result.status}`, meta("quota_exhausted"));
       continue;
     }
     if (result.status === 429) {
       const cooldown = parseRetryAfterHeader(result.retryAfter);
       console.error(`[REST] key ${maskKey(apiKey)} rate limited (429), cooling ${cooldown}s`);
-      await setCooldown(db, apiKey, nowSecs() + cooldown);
-      await recordKeyCall(db, apiKey, { endpoint, status: "429", ...clientMeta });
+      await setCooldown(db, apiKey, nowSecs() + cooldown, meta("429"));
       continue;
     }
     if (result.status === 401 || result.status === 403) {
       console.error(`[REST] key ${maskKey(apiKey)} auth error (${result.status})`);
-      await recordNetworkFailure(db, apiKey, `upstream ${result.status}`, "auth");
-      await recordKeyCall(db, apiKey, { endpoint, status: String(result.status), ...clientMeta });
+      await recordNetworkFailure(db, apiKey, `upstream ${result.status}`, "auth", meta(String(result.status)));
       continue;
     }
     if (result.status >= 500) {
       console.error(`[REST] key ${maskKey(apiKey)} server error (${result.status})`);
-      await recordNetworkFailure(db, apiKey, `upstream ${result.status}`, "network");
-      await recordKeyCall(db, apiKey, { endpoint, status: String(result.status), ...clientMeta });
+      await recordNetworkFailure(db, apiKey, `upstream ${result.status}`, "network", meta(String(result.status)));
       continue;
     }
 
     if (result.status >= 200 && result.status < 300) {
-      await recordSuccess(db, apiKey, costEndpoint, tavilyClient.extractCreditsUsed(result.data));
+      await recordSuccess(
+        db,
+        apiKey,
+        costEndpoint,
+        tavilyClient.extractCreditsUsed(result.data),
+        meta(String(result.status))
+      );
+      markUpstreamSuccess(call.tokenHash);
+    } else {
+      // Passed-through client error. One metadata write, no credit debit,
+      // and it does not trip the failure breaker.
+      await recordKeyCall(db, apiKey, meta(String(result.status)));
     }
-    await recordKeyCall(db, apiKey, { endpoint, status: String(result.status), ...clientMeta });
 
     return { ok: true, status: result.status, data: result.data, apiKey };
   }
+
+  markUpstreamFailure(call.tokenHash);
+  return {
+    ok: false,
+    status: 503,
+    data: {
+      detail: {
+        error: `Gave up after ${budget.used} key attempts.`,
+      },
+    },
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -601,8 +729,10 @@ async function restWithKeyFallback(
 // ---------------------------------------------------------------------------
 function createMcpServer(
   db: D1Database,
-  clientMeta: Pick<KeyCallMeta, "clientIp" | "colo" | "country" | "userAgent"> = {}
+  clientMeta: Pick<KeyCallMeta, "clientIp" | "colo" | "country" | "userAgent"> = {},
+  call: UpstreamCall = {}
 ) {
+  const upstream = (): DeadlineOpts => ({ signal: call.signal });
   const server = new McpServer({
     name: "tavily-mcp",
     version: "1.0.0",
@@ -701,7 +831,13 @@ function createMcpServer(
       // Official tavily-mcp behavior: country only applies to general topic.
       // Force it so a country+news combo cannot 400 upstream.
       const safe = params.country ? { ...params, topic: "general" } : params;
-      return withKeyFallback(db, "tavily_search", (apiKey) => tavilyClient.search(apiKey, safe), clientMeta);
+      return withKeyFallback(
+        db,
+        "tavily_search",
+        (apiKey) => tavilyClient.search(apiKey, safe, upstream()),
+        clientMeta,
+        call
+      );
     }
   );
 
@@ -734,7 +870,7 @@ function createMcpServer(
         .describe("Max relevant chunks per source (1-5). Only when 'query' is provided."),
     },
     async (params) =>
-      withKeyFallback(db, "tavily_extract", (apiKey) => tavilyClient.extract(apiKey, params), clientMeta)
+      withKeyFallback(db, "tavily_extract", (apiKey) => tavilyClient.extract(apiKey, params, upstream()), clientMeta, call)
   );
 
   server.tool(
@@ -815,7 +951,7 @@ function createMcpServer(
         .describe("Max relevant chunks per source (1-5). Only when 'instructions' provided."),
     },
     async (params) =>
-      withKeyFallback(db, "tavily_crawl", (apiKey) => tavilyClient.crawl(apiKey, params), clientMeta)
+      withKeyFallback(db, "tavily_crawl", (apiKey) => tavilyClient.crawl(apiKey, params, upstream()), clientMeta, call)
   );
 
   server.tool(
@@ -868,7 +1004,7 @@ function createMcpServer(
         .describe("Whether to return external links in the final response"),
     },
     async (params) =>
-      withKeyFallback(db, "tavily_map", (apiKey) => tavilyClient.map(apiKey, params), clientMeta)
+      withKeyFallback(db, "tavily_map", (apiKey) => tavilyClient.map(apiKey, params, upstream()), clientMeta, call)
   );
 
   server.tool(
@@ -889,14 +1025,15 @@ function createMcpServer(
         db,
         "tavily_research",
         async (apiKey) => {
-          const result = await tavilyClient.researchAndWait(apiKey, params);
+          const result = await tavilyClient.researchAndWait(apiKey, params, upstream());
           const maybeId = (result as { request_id?: string }).request_id;
           if (maybeId) {
             await rememberResearchOwner(db, maybeId, apiKey);
           }
           return result;
         },
-        clientMeta
+        clientMeta,
+        call
       )
   );
 
@@ -904,28 +1041,68 @@ function createMcpServer(
 }
 
 // ---------------------------------------------------------------------------
-// MCP endpoint — POST /mcp  (also /mcp/ for drop-in URL swap)
+// MCP endpoint — POST /mcp and DELETE /mcp (also /mcp/).
+// POST returns a single JSON-RPC body (enableJsonResponse). The SDK's default
+// SSE response is not used: a stream that outlives the tool call is what the
+// runtime cancels as a hung request.
+// GET is answered with 405 in middleware and never reaches here.
+// DELETE is stateless: 200, nothing to tear down, no transport.
 // ---------------------------------------------------------------------------
-// MCP endpoint — Streamable HTTP over POST/GET/DELETE on /mcp (and /mcp/).
-// POST  = JSON-RPC request/response (single JSON or SSE stream, per Accept).
-// GET   = optional standalone SSE stream for server-initiated notifications.
-// DELETE = close the session (stateless here: returns 200, nothing to tear down).
-// The SDK transport handles all three; unsupported methods get a 405.
-// ---------------------------------------------------------------------------
-async function handleMcp(c: Context<{ Bindings: Env }>) {
-  const server = createMcpServer(c.env.DB, extractClientMeta(c.req.raw));
-  // Web-standard transport: handles POST (JSON-RPC), GET (standalone SSE stream
-  // for server notifications) and DELETE (session close) natively on Workers.
+async function handleMcp(c: Context<AppEnv>) {
+  if (!mcpAllowsMethod(c.req.method)) {
+    return mcpMethodNotAllowed();
+  }
+  if (c.req.method === "DELETE") {
+    return c.body(null, 200);
+  }
+
+  let parsed: unknown;
+  try {
+    parsed = await c.req.json();
+  } catch {
+    return c.json(
+      { jsonrpc: "2.0", error: { code: -32700, message: "Parse error: Invalid JSON" }, id: null },
+      400
+    );
+  }
+
+  // tools/call is the only method that hits Tavily. A client hammering a
+  // failing pool is rejected here, before the MCP server (and its Zod
+  // schemas) is constructed.
+  if (isToolCall(parsed)) {
+    const blocked = openBreaker(c.get("tokenHash"));
+    if (blocked) return blocked;
+  }
+
+  const linked = linkAbort(c.req.raw.signal, REQUEST_BUDGET_MS);
+  const call: UpstreamCall = { signal: linked.signal, tokenHash: c.get("tokenHash") };
+  const server = createMcpServer(c.env.DB, extractClientMeta(c.req.raw), call);
   const transport = new WebStandardStreamableHTTPServerTransport({
-    sessionIdGenerator: undefined, // stateless: no session ids, per-request transports
+    sessionIdGenerator: undefined,
+    enableJsonResponse: true,
   });
 
   try {
     await server.connect(transport);
-    return await transport.handleRequest(c.req.raw);
+    return await transport.handleRequest(c.req.raw, { parsedBody: parsed });
   } catch (error) {
     console.error("MCP error:", error);
-    return c.json({ error: "Internal MCP server error" }, 500);
+    return c.json(
+      { jsonrpc: "2.0", error: { code: -32603, message: "Internal MCP server error" }, id: null },
+      500
+    );
+  } finally {
+    linked.dispose();
+    try {
+      await transport.close();
+    } catch {
+      // The JSON body is already built; closing the transport must not fail the response.
+    }
+    try {
+      await server.close();
+    } catch {
+      // Same as above.
+    }
   }
 }
 
@@ -936,7 +1113,10 @@ app.all("/mcp/", handleMcp);
 // REST API proxy — drop-in for https://api.tavily.com/{search,extract,...}
 // Auth: Bearer AUTH_KEY (or ?tavilyApiKey= / x-api-key). Upstream uses key pool.
 // ---------------------------------------------------------------------------
-async function handleRestPost(c: Context<{ Bindings: Env }>, endpoint: string) {
+async function handleRestPost(c: Context<AppEnv>, endpoint: string) {
+  const blocked = openBreaker(c.get("tokenHash"));
+  if (blocked) return blocked;
+
   let body: Record<string, unknown> = {};
   try {
     body = (await c.req.json()) as Record<string, unknown>;
@@ -945,7 +1125,9 @@ async function handleRestPost(c: Context<{ Bindings: Env }>, endpoint: string) {
   }
 
   const clientMeta = extractClientMeta(c.req.raw);
-  const result = await restWithKeyFallback(c.env.DB, endpoint, "POST", body, null, clientMeta);
+  const result = await withUpstream(c, (call) =>
+    restWithKeyFallback(c.env.DB, endpoint, "POST", body, null, clientMeta, call)
+  );
   if (!result.ok) {
     return c.json(result.data, result.status as 503);
   }
@@ -979,16 +1161,21 @@ app.post("/map", (c) => handleRestPost(c, "/map"));
 app.post("/research", (c) => handleRestPost(c, "/research"));
 
 app.get("/research/:requestId", async (c) => {
+  const blocked = openBreaker(c.get("tokenHash"));
+  if (blocked) return blocked;
   const requestId = c.req.param("requestId");
-  const owner = await lookupResearchOwner(c.env.DB, requestId);
-  const result = await restWithKeyFallback(
-    c.env.DB,
-    `/research/${encodeURIComponent(requestId)}`,
-    "GET",
-    undefined,
-    owner,
-    extractClientMeta(c.req.raw)
-  );
+  const result = await withUpstream(c, async (call) => {
+    const owner = await lookupResearchOwner(c.env.DB, requestId);
+    return restWithKeyFallback(
+      c.env.DB,
+      `/research/${encodeURIComponent(requestId)}`,
+      "GET",
+      undefined,
+      owner,
+      extractClientMeta(c.req.raw),
+      call
+    );
+  });
   if (!result.ok) {
     return c.json(result.data, result.status as 503);
   }
@@ -1022,7 +1209,7 @@ app.get("/usage", async (c) => {
 // Auth is the same API_TOKEN as the REST proxy (Bearer / x-api-key / tavilyApiKey).
 // Upstream calls reuse the key pool with the same quota bookkeeping.
 // ---------------------------------------------------------------------------
-async function handleSearxngSearch(c: Context<{ Bindings: Env }>) {
+async function handleSearxngSearch(c: Context<AppEnv>) {
   // Merge query string + (optional) form-urlencoded body, as SearXNG clients
   // may POST q/format/categories via application/x-www-form-urlencoded.
   const combined = new URLSearchParams();
@@ -1071,13 +1258,10 @@ async function handleSearxngSearch(c: Context<{ Bindings: Env }>) {
   if (params.safeSearch) body.safe_search = true;
   if (params.exactMatch) body.exact_match = true;
 
-  const result = await restWithKeyFallback(
-    c.env.DB,
-    "/search",
-    "POST",
-    body,
-    null,
-    extractClientMeta(c.req.raw)
+  const blocked = openBreaker(c.get("tokenHash"));
+  if (blocked) return blocked;
+  const result = await withUpstream(c, (call) =>
+    restWithKeyFallback(c.env.DB, "/search", "POST", body, null, extractClientMeta(c.req.raw), call)
   );
   if (!result.ok) {
     return c.json(result.data, result.status as 503);
@@ -1228,28 +1412,37 @@ app.post("/api/keys/sync", async (c) => {
       body = {};
     }
     const force = body.force === true;
+    const linked = linkAbort(c.req.raw.signal, REQUEST_BUDGET_MS);
+    try {
+      if (body.apiKey) {
+        const key = await syncKeyUsage(c.env.DB, body.apiKey, { force, signal: linked.signal });
+        return c.json({
+          success: true,
+          synced: key.skipped ? 0 : 1,
+          skipped: key.skipped ? 1 : 0,
+          key,
+          keys: await listKeys(c.env.DB),
+          settings: await getPoolConfig(c.env.DB),
+        });
+      }
 
-    if (body.apiKey) {
-      const key = await syncKeyUsage(c.env.DB, body.apiKey, { force });
+      const result = await syncAllUsage(c.env.DB, {
+        force,
+        deadlineMs: Date.now() + REQUEST_BUDGET_MS,
+        signal: linked.signal,
+      });
+      const keys = await listKeys(c.env.DB);
       return c.json({
         success: true,
-        synced: key.skipped ? 0 : 1,
-        skipped: key.skipped ? 1 : 0,
-        key,
-        keys: await listKeys(c.env.DB),
+        synced: result.synced,
+        skipped: result.skipped,
+        stoppedEarly: result.stoppedEarly === true,
+        keys,
         settings: await getPoolConfig(c.env.DB),
       });
+    } finally {
+      linked.dispose();
     }
-
-    const result = await syncAllUsage(c.env.DB, { force });
-    const keys = await listKeys(c.env.DB);
-    return c.json({
-      success: true,
-      synced: result.synced,
-      skipped: result.skipped,
-      keys,
-      settings: await getPoolConfig(c.env.DB),
-    });
   } catch (err: unknown) {
     const message = err instanceof Error ? err.message : String(err);
     return c.json({ error: message }, 500);
@@ -1261,7 +1454,10 @@ app.get("/api/keys", async (c) => {
     // refresh=1 only schedules a soft sync (respects interval). Use POST /api/keys/sync?force for hard refresh.
     const refresh = c.req.query("refresh") === "1" || c.req.query("refresh") === "true";
     if (refresh || (await hasStaleUsage(c.env.DB))) {
-      c.executionCtx.waitUntil(syncAllUsage(c.env.DB, { force: false }));
+      const deadlineMs = Date.now() + REQUEST_BUDGET_MS;
+      c.executionCtx.waitUntil(
+        syncAllUsage(c.env.DB, { force: false, deadlineMs, maxKeys: CRON_MAX_KEYS })
+      );
     }
     const [keys, settings] = await Promise.all([listKeys(c.env.DB), getPoolConfig(c.env.DB)]);
     return c.json({ keys, settings, usageSyncIntervalPresets: USAGE_SYNC_INTERVAL_PRESETS });
@@ -1316,9 +1512,11 @@ app.put("/api/settings", async (c) => {
     if (body.resetCounters) {
       await resetRequestCounts(c.env.DB);
     }
+    const settings = await getPoolConfig(c.env.DB);
+    rememberRateLimit(settings.rateLimitPerMin ?? rateLimitPerMin(c.env));
     return c.json({
       success: true,
-      settings: await getPoolConfig(c.env.DB),
+      settings,
       keys: await listKeys(c.env.DB),
       usageSyncIntervalPresets: USAGE_SYNC_INTERVAL_PRESETS,
     });
@@ -1349,31 +1547,56 @@ app.get("/", (c) => {
   return c.text("ok", 200);
 });
 
-async function scheduled(controller: ScheduledController, env: Env): Promise<void> {
-  // Single hourly cron runs every due job:
-  //   - deprecated probe  : every hour (revive check)
-  //   - exhausted probe   : every hour (keys within quotaProbeLeadSecs of reset)
-  //   - usage sync        : every hour; syncAllUsage internally skips keys whose
-  //                         credit_synced_at is newer than usageSyncIntervalSecs,
-  //                         so the admin-settable interval IS the real cadence.
+async function scheduled(_controller: ScheduledController, env: Env): Promise<void> {
+  // One hourly cron. A second invocation (platform retry, or the next hour
+  // starting while this one is still in fetch) must not run beside it.
+  if (cronRunning) {
+    console.log("[scheduled] skip: previous run still active in this isolate");
+    return;
+  }
+  cronRunning = true;
+  const linked = linkAbort(undefined, CRON_BUDGET_MS);
+  const budget = {
+    deadlineMs: Date.now() + CRON_BUDGET_MS,
+    maxKeys: CRON_MAX_KEYS,
+    signal: linked.signal,
+  };
+  let release = false;
   try {
-    const deprecated = await probeDeprecatedKeys(env.DB);
+    release = await tryAcquireCronLock(env.DB);
+    if (!release) {
+      console.log("[scheduled] skip: cron lock held");
+      return;
+    }
+    // Refresh the in-memory rate-limit ceiling without waiting for traffic.
+    try {
+      rememberRateLimit(await effectiveRateLimitPerMin(env.DB, env));
+    } catch {
+      // Env default stays in effect until the next allowed request.
+    }
+
+    // Usage sync first so a short budget still moves credits forward.
+    // syncAllUsage skips keys newer than the admin interval.
+    const result = await syncAllUsage(env.DB, { force: false, ...budget });
     console.log(
-      `[scheduled] deprecated probe: probed=${deprecated.probed} revived=${deprecated.revived} skipped=${deprecated.skipped}`
+      `[scheduled] usage sync: synced=${result.synced} skipped=${result.skipped} stoppedEarly=${result.stoppedEarly === true}`
     );
 
-    // Exhausted probe itself skips keys not near quota_reset_at.
-    const exhausted = await probeExhaustedKeys(env.DB);
+    const deprecated = await probeDeprecatedKeys(env.DB, budget);
     console.log(
-      `[scheduled] exhausted probe: probed=${exhausted.probed} revived=${exhausted.revived} skipped=${exhausted.skipped}`
+      `[scheduled] deprecated probe: probed=${deprecated.probed} revived=${deprecated.revived} skipped=${deprecated.skipped} stoppedEarly=${deprecated.stoppedEarly === true}`
     );
 
-    const result = await syncAllUsage(env.DB, { force: false });
+    const exhausted = await probeExhaustedKeys(env.DB, budget);
     console.log(
-      `[scheduled] usage sync: synced=${result.synced} skipped=${result.skipped}`
+      `[scheduled] exhausted probe: probed=${exhausted.probed} revived=${exhausted.revived} skipped=${exhausted.skipped} stoppedEarly=${exhausted.stoppedEarly === true}`
     );
   } catch (err) {
     console.error("[scheduled] failed:", err);
+  } finally {
+    linked.dispose();
+    if (release) await releaseCronLock(env.DB);
+    cronRunning = false;
   }
 }
 
